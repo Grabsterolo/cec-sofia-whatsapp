@@ -1603,7 +1603,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
   // SOFIA_USAGE.
   const tratamientos = indexarTratamientos(knowledge_base);
   const { fragmentos, nombradas } = sumarFichasNombradas(chunks, tratamientos, textoDeBusqueda(history));
-  const systemBlocks = buildSystemBlocks(system, knowledge_base, fragmentos, tratamientos, bloqueDeCriterios(sofiaConfig));
+  const systemBlocks = buildSystemBlocks(system, knowledge_base, fragmentos, tratamientos, bloqueDeCriterios(sofiaConfig), history);
 
   // Only this turn's message needs the image block — everything else in
   // history is already plain text (never persisted as an image, see above).
@@ -3482,7 +3482,183 @@ function sumarFichasNombradas(chunks, tratamientos, texto) {
   };
 }
 
-function buildSystemBlocks(system, knowledge_base, chunks, tratamientos, criterios = null) {
+// ---------------------------------------------------------------------------
+// Idioma del paciente
+//
+// El system_prompt ya trae una sección "# Idioma de respuesta" explícita, y no
+// alcanza. Medido el 2026-12-04 sobre todas las sesiones desde julio: de las
+// conversaciones donde la paciente escribe en inglés con sus propias palabras,
+// en 2 de cada 3 Sofía contesta en español al menos una vez (noviembre: 14 de
+// 18). No es que no detecte el idioma — cuando la paciente pide "In English
+// please" cambia perfecto, y al mensaje siguiente se devuelve al español. Un
+// caso del 2026-12-04 tuvo que pedirlo dos veces en la misma conversación, y
+// el mensaje de cierre ("el equipo le va a escribir") salió en español igual.
+//
+// La causa es la distancia: la sección del idioma está en el 6% inicial de un
+// prompt de 66.000 caracteres, y todo lo que viene después —fichas, reglas de
+// precio, de cierre, de traspaso— está en español. Gana la instrucción que
+// está más cerca de la respuesta. Por eso el arreglo NO es reescribir la
+// regla: es ponerla al final, en el último bloque, pegada al turno.
+//
+// Se decide en código y no se le pregunta al modelo: es determinista, se puede
+// medir, y no gasta un viaje más.
+//
+// Solo inglés. En 105.265 mensajes de paciente hay 29 en alfabetos no latinos
+// (15 cirílico, 14 CJK) — no hay volumen que justifique detectar más idiomas,
+// y para esos la sección del prompt sigue aplicando como hoy.
+
+// Palabras función que existen en UN idioma y no en el otro. Nada de palabras
+// que se escriben igual en ambos ("no", "me", "a", "si/is"): son las que
+// producen los falsos positivos. Tampoco nombres de tratamientos — "Mommy
+// Makeover", "tummy tuck" y "lipo 360" los escribe media Costa Rica en
+// español, y clasificarlos como inglés haría que Sofía le contestara en
+// inglés a una paciente tica.
+const PALABRAS_INGLES = new Set([
+  "the", "you", "your", "yours", "i", "im", "ive", "my", "mine", "we", "our",
+  "they", "them", "their", "this", "that", "these", "those", "it", "its",
+  "is", "are", "am", "was", "were", "be", "been", "being", "do", "does",
+  "did", "doesnt", "dont", "have", "has", "had", "can", "cant", "could",
+  "would", "should", "will", "wont", "may", "might", "must",
+  "and", "but", "or", "if", "because", "so", "than", "then", "also", "just",
+  "very", "much", "many", "more", "most", "about", "with", "without", "from",
+  "for", "of", "in", "on", "at", "to", "into", "by", "out", "up", "down",
+  "what", "when", "where", "how", "why", "which", "who", "whose",
+  "want", "need", "know", "think", "like", "get", "give", "make", "take",
+  "see", "say", "tell", "ask", "come", "go", "going", "looking", "interested",
+  "hello", "hi", "hey", "please", "thanks", "thank", "sorry", "yes",
+  "good", "morning", "afternoon", "evening", "night", "today", "tomorrow",
+  "week", "month", "year", "years", "old", "english", "spanish",
+  "price", "prices", "cost", "costs", "appointment", "consultation",
+  "surgery", "surgeon", "procedure", "treatment", "doctor", "clinic",
+  "available", "schedule", "book", "information", "info", "info?",
+]);
+
+const PALABRAS_ESPANOL = new Set([
+  "que", "qué", "de", "del", "la", "las", "los", "el", "un", "una", "unos",
+  "unas", "por", "para", "con", "sin", "sobre", "como", "cómo", "cuando",
+  "cuándo", "cuanto", "cuánto", "cuánta", "cuáles", "cuál", "donde", "dónde",
+  "porque", "pero", "también", "tambien", "muy", "más", "mas", "menos",
+  "está", "esta", "están", "estan", "es", "son", "soy", "estoy", "era",
+  "tengo", "tiene", "tienen", "quiero", "quisiera", "queria", "quería",
+  "necesito", "puedo", "puede", "pueden", "podría", "podria", "hacer",
+  "saber", "gustaría", "gustaria", "gracias", "hola", "buenos", "buenas",
+  "días", "dias", "tardes", "noches", "usted", "ustedes", "su", "sus",
+  "mi", "mis", "le", "les", "lo", "se", "ya", "hay", "bien", "favor",
+  "precio", "precios", "costo", "cuesta", "valor", "cita", "valoración",
+  "valoracion", "cirugía", "cirugia", "tratamiento", "consulta", "doctora",
+  "información", "informacion", "disponible", "agendar", "señora", "señor",
+  "años", "anos", "ahora", "después", "despues", "antes", "nada", "algo",
+]);
+
+// Lo que en el mensaje lo escribió Meta y no la paciente. Tiene que salir
+// ANTES de contar palabras: el formulario de Lead Ads llega con la cabecera y
+// las etiquetas en inglés y las respuestas en español, así que sin quitarlo
+// una paciente tica queda clasificada como inglesa. Medido sobre las últimas
+// 4.000 sesiones: era el falso positivo más común, ~15 de 82.
+//
+// Se quita el trozo enlatado y se clasifica LO QUE QUEDA, que sí lo escribió
+// ella. Si no queda nada, el mensaje no dice nada del idioma y se devuelve
+// null — que es el comportamiento de hoy, no un error.
+// Ver project_boton_del_anuncio_escribe_el_precio.
+const ENLATADOS_DE_META = [
+  /^\s*hello[!.]?\s*can i get more info on this\??/i,
+  /^\s*hello[!.]?\s*i filled out your form and would like to know more about your business\.?/i,
+  /^\s*how much do your services cost\??/i,
+  /hello[!.]?\s*i came across your ad on tiktok and would like to find out more\.?/i,
+  /^\s*(full name|whatsapp number|phone number|email|tiktok id)\s*:.*$/gim,
+  // El texto de un link que la paciente mandó, que el propio Worker expande y
+  // pega al mensaje (ver index.js, "CONTENIDO DE REFERENCIA"). Es una página
+  // externa, normalmente en inglés, y no la escribió ella: una cadena de spam
+  // en español con un link a una página en inglés quedaba clasificada como
+  // inglés. Se corta desde la marca hasta el final.
+  /\[\s*CONTENIDO DE REFERENCIA[\s\S]*$/i,
+];
+
+function quitarEnlatadosDeMeta(texto) {
+  let limpio = String(texto || "");
+  for (const patron of ENLATADOS_DE_META) limpio = limpio.replace(patron, " ");
+  return limpio;
+}
+
+// Una nota de voz NO decide el idioma. Las transcribe Whisper y sus
+// alucinaciones son en inglés sobre audio que viene en español — en la
+// validación salieron "Thank you for watching", "Thanks." y "Please
+// Subscribe, Like, & Comment on where to head to next!", todas sobre notas de
+// voz de pacientes ticas. Por tres palabras alucinadas Sofía le habría
+// contestado en inglés a una paciente que le habló en español.
+//
+// El costo de descartarlas es la paciente anglohablante que solo manda notas
+// de voz: ahí Sofía queda como está hoy, con la regla del prompt y nada más.
+// Se prefiere ese costo al de ofenderle el idioma a una paciente tica, que es
+// el caso con volumen.
+const ES_TRANSCRIPCION = /^\s*\[\s*transcripci[oó]n/i;
+
+function textoDelMensaje(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => (typeof p === "string" ? p : p?.text || "")).join(" ");
+  }
+  return "";
+}
+
+// 'en' | 'es' | null (null = no se puede saber: "Yes", "No and no", "Lipo 360",
+// un emoji, el enlatado de Meta sin nada más).
+function idiomaDelMensaje(texto) {
+  const crudo = String(texto || "");
+  const limpio = quitarEnlatadosDeMeta(crudo)
+    .toLowerCase()
+    .replace(/['\u2019]/g, "")
+    .replace(/[^a-z\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1\s]/g, " ")
+    .trim();
+  if (!limpio) return null;
+  if (ES_TRANSCRIPCION.test(crudo)) return null;
+
+  let en = 0;
+  let es = 0;
+  for (const palabra of limpio.split(/\s+/)) {
+    if (PALABRAS_INGLES.has(palabra)) en++;
+    if (PALABRAS_ESPANOL.has(palabra)) es++;
+  }
+
+  // Dos palabras inglesas y más que españolas: inglés. El umbral de 2 es lo
+  // que deja afuera "No and no" y "Info", que no dicen nada del idioma.
+  if (en >= 2 && en > es) return "en";
+  if (es >= 1 && es >= en) return "es";
+  return null;
+}
+
+// Gana el último mensaje del paciente que se pueda clasificar, no el último a
+// secas: así "No and no" o "Yes" no borran el inglés de los mensajes
+// anteriores, y un cambio de idioma a mitad de conversación sí se respeta.
+// Seis mensajes de ventana: más atrás ya no es este turno.
+function idiomaDelPaciente(messages) {
+  const delPaciente = (messages || [])
+    .filter((m) => m?.role === "user")
+    .slice(-6)
+    .reverse();
+  for (const m of delPaciente) {
+    const idioma = idiomaDelMensaje(textoDelMensaje(m.content));
+    if (idioma) return idioma;
+  }
+  return null;
+}
+
+// El recordatorio va en el ÚLTIMO bloque del system, sin cache_control y
+// después de la hora: es el texto que queda más cerca de la respuesta. Nombra
+// el cierre y el traspaso a propósito, porque ahí es donde más se devolvía al
+// español — esas reglas están escritas en español y pegadas al final del
+// prompt.
+function bloqueDeIdioma(messages) {
+  if (idiomaDelPaciente(messages) !== "en") return null;
+  return [
+    "IDIOMA DE ESTE TURNO: la paciente le está escribiendo en INGLÉS.",
+    "Escriba su respuesta completa en inglés: la explicación, las preguntas que le haga, el cierre y el aviso de que el equipo la va a contactar.",
+    "La BASE DE CONOCIMIENTO y las reglas de este prompt están en español, pero eso no cambia el idioma de la respuesta: el contenido se traduce, no se responde en español.",
+    "No vuelva al español en los turnos siguientes mientras ella siga escribiendo en inglés, ni espere que se lo pida.",
+  ].join(" ");
+}
+
+function buildSystemBlocks(system, knowledge_base, chunks, tratamientos, criterios = null, history = []) {
   const systemBlocks = [
     {
       type: "text",
@@ -3589,6 +3765,11 @@ function buildSystemBlocks(system, knowledge_base, chunks, tratamientos, criteri
     type: "text",
     text: `Fecha y hora actual en Costa Rica: ${formatCostaRicaDateTime()}.`,
   });
+
+  // Va DESPUÉS de la hora, último de todo y sin cache_control: es el texto que
+  // queda más cerca de la respuesta. Ver bloqueDeIdioma().
+  const avisoDeIdioma = bloqueDeIdioma(history);
+  if (avisoDeIdioma) systemBlocks.push({ type: "text", text: avisoDeIdioma });
 
   return systemBlocks;
 }
