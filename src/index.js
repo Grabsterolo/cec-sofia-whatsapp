@@ -1628,7 +1628,13 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     console.log("SOFIA_NOTA_NOCTURNA", JSON.stringify({ prospectId, yaAvisado: enTraspasoDiferido }));
   }
 
-  const claudeData = await callClaude(env, systemBlocks, historyConNota);
+  // El aviso de idioma va al final de todo, después de la nota nocturna, para
+  // que sea lo último que el modelo lee. Se decide sobre `history` y no sobre
+  // `historyConNota` porque esa nota es texto del sistema en español pegado al
+  // mensaje de la paciente (ver conAvisoDeIdioma).
+  const historyParaClaude = conAvisoDeIdioma(historyConNota, history);
+
+  const claudeData = await callClaude(env, systemBlocks, historyParaClaude);
 
   // Lo único que demuestra que el caching y el RAG están funcionando. Es el
   // modo de falla más caro que existe porque es silencioso: si alguien mete un
@@ -3641,6 +3647,57 @@ function idiomaDelPaciente(messages) {
     if (idioma) return idioma;
   }
   return null;
+}
+
+// Dos refuerzos, no uno. Medido contra producción el 2026-12-04, sobre el caso
+// real: con el recordatorio SOLO en el system, Sofía contestó en inglés 3 de 8
+// veces. El patrón de las fallas dice por qué — "Good morning! Entiendo: para
+// lograr una figura más curvilínea…": arranca en inglés y se cae al español en
+// la misma frase.
+//
+// Lo que pesa no es la sección del prompt, es el HISTORIAL. Cuando la
+// conversación ya trae un turno suyo en español —y lo trae justamente porque
+// este bug ya ocurrió una vez— el modelo imita su propio estilo anterior por
+// encima de cualquier instrucción del system. O sea: una sola respuesta en
+// español deja la conversación pegada al español.
+//
+// Por eso el aviso fuerte va DENTRO del último mensaje del paciente, que es lo
+// último que el modelo lee, y dice explícitamente que ignore sus propios
+// mensajes anteriores. El del system se queda: es barato y ayuda cuando el
+// historial todavía no tiene respuestas en español.
+//
+// La nota NO se guarda en la base: se pega solo a la copia que viaja a la API
+// (claudeMessages en el chat web, historyForClaude en el Worker). El formato de
+// nota entre corchetes es el que este código ya usa para el texto de los links
+// (ver "CONTENIDO DE REFERENCIA"), y Sofía no lo repite ni lo comenta.
+const NOTA_DE_IDIOMA =
+  "\n\n[NOTA DEL SISTEMA — no la mencione, no la responda, no la repita: " +
+  "este mensaje está escrito en inglés. Responda TODO en inglés: la explicación, " +
+  "las preguntas que le haga, el cierre y el aviso de que el equipo la va a " +
+  "contactar. Aunque sus propias respuestas anteriores de esta conversación estén " +
+  "en español, y aunque la base de conocimiento esté en español, esta respuesta va " +
+  "completa en inglés.]";
+
+// `mensajesParaDecidir` existe por la nota nocturna: en el Worker el historial
+// que viaja a Claude ya puede traerle pegada al último mensaje del paciente una
+// nota del sistema en español (ver conNotaNocturna), y esa nota, contada como si
+// la hubiera escrito ella, volvería el mensaje "español" y apagaría el aviso.
+// Así se decide sobre el historial de verdad y se escribe sobre el que viaja.
+function conAvisoDeIdioma(mensajes, mensajesParaDecidir = mensajes) {
+  if (idiomaDelPaciente(mensajesParaDecidir) !== "en") return mensajes;
+
+  const desdeElFinal = [...mensajes].reverse().findIndex((m) => m?.role === "user");
+  if (desdeElFinal < 0) return mensajes;
+  const i = mensajes.length - 1 - desdeElFinal;
+
+  const copia = mensajes.slice();
+  const ultimo = copia[i];
+  // El turno con imagen llega como array de bloques (ver contentForClaude en el
+  // Worker): ahí la nota es un bloque de texto más, no una concatenación.
+  copia[i] = Array.isArray(ultimo.content)
+    ? { ...ultimo, content: [...ultimo.content, { type: "text", text: NOTA_DE_IDIOMA }] }
+    : { ...ultimo, content: `${ultimo.content || ""}${NOTA_DE_IDIOMA}` };
+  return copia;
 }
 
 // El recordatorio va en el ÚLTIMO bloque del system, sin cache_control y
