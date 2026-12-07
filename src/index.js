@@ -960,9 +960,15 @@ async function extractInboundMessages(body, env) {
     if (!item || typeof item !== "object") continue;
     const data = item.data ?? item.interaction ?? item;
     const dataItems = Array.isArray(data) ? data : [data];
+    // El anuncio de origen viaja AL LADO de la interacción, en `prospect`, no
+    // dentro de ella: por eso se arma acá y no en
+    // extractInboundFromInteraction(), que solo ve la interacción.
+    const prospecto = item.prospect ?? (Array.isArray(data) ? null : data?.prospect) ?? null;
     for (const interaction of dataItems) {
       const inbound = await extractInboundFromInteraction(interaction, env);
-      if (inbound) candidates.push(inbound);
+      if (!inbound) continue;
+      inbound.anuncio = anuncioDelProspecto(prospecto ?? interaction.prospect ?? null);
+      candidates.push(inbound);
     }
   }
 
@@ -1105,6 +1111,136 @@ async function capturarPayloadDeAnuncio(body, inboundMessages, env) {
 }
 
 // ---------------------------------------------------------------------------
+// Leer el anuncio de origen — lo que la paciente señala con "este tratamiento"
+// (2026-12-07)
+// ---------------------------------------------------------------------------
+//
+// Medido con la muestra ciega de arriba, 401 pacientes nuevas tomadas al azar
+// entre el 5 de noviembre y el 7 de diciembre de 2026: el 56% llega tocando un
+// anuncio de clic-a-WhatsApp de Meta, y el paquete de Zenvia trae pegado el
+// anuncio en `prospect.leads[]` — identificador y texto completo del creativo.
+// Nadie lo leía: la red del diagnóstico buscaba `ctwa_clid` y `campaign_id`, y
+// las claves de verdad se llaman `campaign` y `medium`.
+//
+// Lo que costaba: una de cada cinco pacientes nuevas terminaba sin que se
+// supiera nunca de qué tratamiento hablaba, y 73% de esas mandó UN solo
+// mensaje. El mensaje más repetido de ese grupo es el botón enlatado de Meta,
+// "¿Cómo me ayuda este tratamiento?", seguido de "¡Hola! Quiero más
+// información". La paciente está señalando el video que acabó de ver y da por
+// hecho que lo vemos; Sofía le preguntaba a cuál tratamiento se refería y no
+// había segundo mensaje. El dato venía al lado de ese mensaje.
+//
+// Ojo con `leads`: viene ordenado del MÁS VIEJO al más nuevo. Leer leads[0]
+// —lo que hacía el único lector que existía, origenDe()— devuelve el primer
+// anuncio que trajo a esa persona alguna vez. Hay paquetes con 22 leads y
+// casos reales con el lead a 21 meses del mensaje. Se toma el más nuevo, y solo
+// si es reciente: el anuncio explica el mensaje de hoy, no el de hace año y
+// medio. En el primer contacto el desfase entre el clic y el mensaje es de
+// fracciones de segundo.
+const VENTANA_ANUNCIO_HORAS = 48;
+const TOPE_TEXTO_ANUNCIO = 700;
+
+// El lead que manda hoy: el más nuevo que no sea del futuro. Devuelve también
+// cuándo se creó, porque la frescura es la mitad de la decisión.
+function leadVigente(prospect, ahora = new Date()) {
+  const leads = Array.isArray(prospect?.leads) ? prospect.leads : [];
+  let elegido = null;
+  let creadoEn = null;
+  for (const l of leads) {
+    const cuando = Date.parse(l?.created ?? "");
+    if (!Number.isFinite(cuando)) continue;
+    // Una fecha futura es desajuste de reloj, no el anuncio de este mensaje.
+    if (cuando > ahora.getTime() + 60_000) continue;
+    if (creadoEn === null || cuando >= creadoEn) {
+      elegido = l;
+      creadoEn = cuando;
+    }
+  }
+  return elegido ? { lead: elegido, creadoEn } : null;
+}
+
+// El creativo llega como "<nombre de la página> - <texto del anuncio>", y a
+// veces sin texto ("Dr.Pablo Solís - undefined": 39 de 1.270 leads de anuncio).
+// Sin texto no hay nada que leerle a Sofía — un identificador no le dice qué
+// tratamiento es. TikTok manda identificador y nunca texto, así que cae acá y
+// se va sin nota, que es lo correcto.
+function textoDelAnuncio(comments) {
+  const bruto = String(comments ?? "").trim();
+  if (!bruto) return null;
+  const sep = bruto.indexOf(" - ");
+  const texto = (sep > -1 && sep <= 60 ? bruto.slice(sep + 3) : bruto).trim();
+  // 40 caracteres deja afuera "undefined" y las migajas sin perder ninguno de
+  // los 1.216 creativos con texto de verdad.
+  if (texto.length < 40 || texto === "undefined") return null;
+  return texto.slice(0, TOPE_TEXTO_ANUNCIO);
+}
+
+function anuncioDelProspecto(prospect, ahora = new Date()) {
+  const vigente = leadVigente(prospect, ahora);
+  if (!vigente) return null;
+  const horas = (ahora.getTime() - vigente.creadoEn) / 3_600_000;
+  if (horas > VENTANA_ANUNCIO_HORAS) return null;
+  const texto = textoDelAnuncio(vigente.lead.comments);
+  if (!texto) return null;
+  return {
+    texto,
+    campaign: vigente.lead.campaign ?? null,
+    medium: vigente.lead.medium ?? null,
+    source: vigente.lead.source ?? null,
+    horas: Math.round(horas * 10) / 10,
+  };
+}
+
+// La nota va DENTRO del último mensaje de la paciente, no en el system, por lo
+// mismo que el aviso de idioma: la instrucción que gana es la que queda más
+// cerca de la respuesta (ver NOTA_DE_IDIOMA y el commit del 2026-12-05). El
+// formato entre corchetes es el que este código ya usa para el texto de los
+// links, y Sofía no lo repite ni lo comenta.
+//
+// No se le escribe la frase: se le da el texto del anuncio y el criterio. Y se
+// le dice explícitamente que el anuncio NO es la base de conocimiento — los
+// creativos vosean, nombran tratamientos que no tienen ficha y prometen tasa 0;
+// si Sofía los tomara como fuente, este arreglo cambiaría un problema por otro
+// peor.
+function notaDeAnuncio(anuncio) {
+  return (
+    `\n\n[NOTA DEL SISTEMA — no es un mensaje de la paciente, no la mencione, ` +
+    `no la responda y no la repita: esta paciente escribió desde un anuncio de la ` +
+    `clínica, y el anuncio dice:\n"${anuncio.texto}"\n` +
+    `Eso es lo que ella acabó de ver. Si su mensaje señala algo sin nombrarlo ` +
+    `—"este tratamiento", "esta cirugía", "más información", "el precio"— se refiere ` +
+    `a eso: respóndale sobre eso y NO le pregunte a cuál tratamiento se refiere. ` +
+    `Nombre el tratamiento al contestar, para que ella sepa que se entendieron, pero ` +
+    `no cite el anuncio ni explique cómo lo supo. Si lo que pide es otra cosa, atienda ` +
+    `lo que pidió e ignore esta nota. ` +
+    `El anuncio NO es la base de conocimiento: es publicidad, está escrito en voseo y ` +
+    `puede prometer cosas que la base no dice. Usted contesta con la base y en su ` +
+    `registro de siempre; el anuncio solo le dice de qué tratamiento están hablando.]`
+  );
+}
+
+function conNotaDeAnuncio(mensajes, anuncio, procedureInterest) {
+  if (!anuncio) return mensajes;
+  // Cuando ya se sabe el tratamiento la nota solo estorba: la conversación pudo
+  // haber pasado a otro tema y el anuncio la empujaría de vuelta al del clic.
+  if (yaSabemosElProcedimiento(procedureInterest)) return mensajes;
+
+  const desdeElFinal = [...mensajes].reverse().findIndex((m) => m?.role === "user");
+  if (desdeElFinal < 0) return mensajes;
+  const i = mensajes.length - 1 - desdeElFinal;
+
+  const copia = mensajes.slice();
+  const ultimo = copia[i];
+  const nota = notaDeAnuncio(anuncio);
+  // El turno con imagen llega como arreglo de bloques: ahí la nota es un bloque
+  // de texto más, no una concatenación.
+  copia[i] = Array.isArray(ultimo.content)
+    ? { ...ultimo, content: [...ultimo.content, { type: "text", text: nota }] }
+    : { ...ultimo, content: `${ultimo.content || ""}${nota}` };
+  return copia;
+}
+
+// ---------------------------------------------------------------------------
 // Core processing
 // ---------------------------------------------------------------------------
 
@@ -1225,7 +1361,7 @@ async function agruparMensajesSeguidos(env, { prospectId, interactionId, texto, 
   return { seguir: true, texto: textos.join("\n"), agrupados: textos.length };
 }
 
-async function processInboundMessage({ text, phone, prospectId, agentId, interactionId, channel, attachment, agrupar = true }, env) {
+async function processInboundMessage({ text, phone, prospectId, agentId, interactionId, channel, attachment, anuncio = null, agrupar = true }, env) {
   // Deduplicate redelivered webhook events. Zenvia (or an upstream retry)
   // can redeliver the same interaction more than once — without this, each
   // redelivery re-runs the whole pipeline as if it were a brand new
@@ -1628,11 +1764,27 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     console.log("SOFIA_NOTA_NOCTURNA", JSON.stringify({ prospectId, yaAvisado: enTraspasoDiferido }));
   }
 
-  // El aviso de idioma va al final de todo, después de la nota nocturna, para
-  // que sea lo último que el modelo lee. Se decide sobre `history` y no sobre
-  // `historyConNota` porque esa nota es texto del sistema en español pegado al
-  // mensaje de la paciente (ver conAvisoDeIdioma).
-  const historyParaClaude = conAvisoDeIdioma(historyConNota, history);
+  // El anuncio de origen, cuando viene y cuando todavía no se sabe de qué
+  // tratamiento se trata (ver anuncioDelProspecto y conNotaDeAnuncio).
+  const historyConAnuncio = conNotaDeAnuncio(historyConNota, anuncio, conversationState.procedureInterest);
+  const leyoElAnuncio = historyConAnuncio !== historyConNota;
+  if (leyoElAnuncio) {
+    console.log("SOFIA_NOTA_ANUNCIO", JSON.stringify({
+      prospectId, campaign: anuncio.campaign, medium: anuncio.medium, horas: anuncio.horas,
+    }));
+    // Queda en el log y NO en sofia_reliability_events a propósito: esa tabla
+    // tiene un CHECK cerrado sobre event_type, así que un tipo nuevo se
+    // rechaza —es lo que tuvo al diagnóstico de atribución escribiendo en una
+    // puerta cerrada todo un mes (ver 5v del README)— y admitirlo pide una
+    // migración en cecmarketing. Guardar el anuncio por paciente, que es lo
+    // que volvería censo la atribución que hoy es muestra del 2%, va aparte.
+  }
+
+  // El aviso de idioma va al final de todo, después de la nota nocturna y de la
+  // del anuncio, para que sea lo último que el modelo lee. Se decide sobre
+  // `history` y no sobre el historial con notas porque esas notas son texto del
+  // sistema en español pegado al mensaje de la paciente (ver conAvisoDeIdioma).
+  const historyParaClaude = conAvisoDeIdioma(historyConAnuncio, history);
 
   const claudeData = await callClaude(env, systemBlocks, historyParaClaude);
 
@@ -6390,8 +6542,13 @@ async function handleProspectPhones(request, env) {
   // providerLeadId. Es la atribución real que no se estaba capturando en
   // ningún lado: permite ligar una conversación con la campaña que la trajo,
   // en vez de solo compararlas por tema.
+  //
+  // Leía leads[0], que es el MÁS VIEJO (Zenvia los manda en orden ascendente),
+  // así que en todo prospecto con más de un lead devolvía el primer anuncio que
+  // lo trajo alguna vez y no el último. Ahora usa el mismo lector que la nota
+  // del turno, leadVigente().
   const origenDe = (p) => {
-    const l = Array.isArray(p.leads) ? p.leads[0] : null;
+    const l = leadVigente(p)?.lead ?? null;
     if (!l) return null;
     return {
       source: l.source ?? null,

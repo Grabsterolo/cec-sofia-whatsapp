@@ -1859,13 +1859,13 @@ Prospect de Zenvia, que no estaba documentada.
 1. **El teléfono vive en `phones`**, un array de *strings* — no en
    `phoneNumber` ni ninguno de los nombres que se probaron a ciegas. Buscarlo
    mal devolvía cero teléfonos sin dar ningún error.
-2. **`leads` NO trae atribución publicitaria útil.** Sus campos se llaman
-   `source`, `utmSource`, `providerKey`, `providerLeadId` — pero los valores
-   reales son `source: "WHATSAPP"`, `utmSource: "WHATSAPP"`,
-   `providerKey: "wasp"`, y `providerLeadId` es el teléfono. **No hay campaña
-   ni anuncio.** Meta manda ese dato en sus anuncios click-to-WhatsApp, pero
-   no llega a través de Zenvia. Conviene revisar los estados abiertos por si
-   difieren, pero en `archived` no está.
+2. ~~**`leads` NO trae atribución publicitaria útil.**~~ **FALSO — corregido
+   el 2026-12-07.** Sí la trae: además de `source`, `utmSource`, `providerKey`
+   y `providerLeadId` (el teléfono), cada lead trae `campaign` con el
+   identificador del anuncio, `medium: "ctwa"` y `comments` con el **texto
+   completo del creativo**. Esta exploración miró solo los prospectos
+   `archived`, donde los leads viejos no lo tienen; en el tráfico vivo está en
+   el 56% de las pacientes nuevas. Ver 5v.
 3. **El tope de 5.000 se está alcanzando hoy**: la primera llamada a
    `archived` devolvió exactamente 5000.
 
@@ -2773,6 +2773,46 @@ Arreglado el 2026-11-05 por los dos lados: la migración
 muestra de control en cero**: esa dispara con o sin anuncios. Si este
 diagnóstico vuelve a dar cero alguna vez, mirar primero el control — la
 lectura "Zenvia no lo manda" solo vale si el control trae filas.
+
+### Lo que contestó el diagnóstico (2026-12-07)
+
+**El `ctwa_clid` no llega nunca; el anuncio sí.** En 2.254 paquetes no hay un
+solo `referral`, `ctwa_clid`, `ad_id`, `campaign_id` ni bloque `Source: Meta`:
+por eso `ctwa_payload_anuncio` tiene cero filas en toda su vida y todo lo que
+existe salió de la muestra ciega del 2% — la guarda funcionó, la red no.
+
+Lo que sí viene, en `prospect.leads[]`:
+
+```
+created: "2026-12-07T05:22:23.608Z"   ← fecha del clic
+source: "WHATSAPP" | "FACEBOOK" | "INSTAGRAM" | "TIKTOK"
+campaign: "52538180436987"            ← identificador del anuncio
+medium: "ctwa" | "tiktok"
+comments: "<nombre de la página> - <texto completo del anuncio>"
+```
+
+Sobre 401 pacientes nuevas tomadas al azar en su primer contacto (5 nov – 7
+dic 2026, 1 de cada 16): 55,9% llega por anuncio de Meta de clic-a-WhatsApp,
+20,7% por Messenger, 18,2% por WhatsApp sin ningún dato de origen, 3,7% por
+Instagram y 0,5% por anuncio de TikTok. De Google Ads no hay rastro. Los
+identificadores de 13 y 14 dígitos **sí resuelven** en la cuenta de Arweb a
+nivel anuncio (25 de 25 probados); los de 18 dígitos (`120…`, 12% de los
+clics) son de la cuenta propia del CEC, que no es consultable por MCP.
+
+Dos trampas, las dos medidas:
+
+- **`leads` viene del más viejo al más nuevo.** Leer `leads[0]` devuelve el
+  primer anuncio que trajo a esa persona alguna vez: hay paquetes con 22 leads
+  y casos con el lead a 21 meses del mensaje. Se toma el más nuevo
+  (`leadVigente()`) y solo dentro de `VENTANA_ANUNCIO_HORAS`.
+- **El texto falta en una minoría.** 39 de 1.270 leads de anuncio terminan en
+  `undefined`, y TikTok manda identificador sin texto nunca. Sin texto no hay
+  nota: un identificador no le dice a Sofía qué tratamiento es.
+
+Esto es lo que lee `anuncioDelProspecto()` y lo que `conNotaDeAnuncio()` le
+pega al último mensaje de la paciente mientras todavía no se sepa el
+tratamiento. Guardarlo por paciente —y volver censo la atribución— todavía
+no está: necesita una migración y la trampa de abajo.
 
 ### La trampa para cuando toque guardarlo
 
