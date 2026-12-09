@@ -743,6 +743,12 @@ export default {
       return handleHandoffThreads(request, env);
     }
 
+    // Pasamanos de solo lectura a Zenvia para la migración. Inerte mientras
+    // EXPORT_TRIGGER_SECRET no esté puesto. Ver handleExportZenvia.
+    if (request.method === "GET" && url.pathname === "/export/zenvia") {
+      return handleExportZenvia(request, env);
+    }
+
     if (request.method === "POST" && url.pathname === "/sync/phones") {
       return handleSyncPhones(request, env);
     }
@@ -6585,6 +6591,115 @@ async function handleProspectPhones(request, env) {
     porOrigen,
     prospectos: filas,
   }), { status: 200, headers: { "content-type": "application/json" } });
+}
+
+// GET /export/zenvia — un pasamanos de SOLO LECTURA a la API de Zenvia, para
+// poder extraer el histórico completo de cara a la migración a otro CRM.
+//
+// Por qué existe. La ZENVIA_API_KEY vive únicamente acá: en Cloudflare los
+// secretos son de solo escritura y no se pueden leer de vuelta, y el panel de
+// Zenvia no la tenía a mano. Sin este endpoint la única salida era crear una
+// llave nueva, y Zenvia NO documenta si al crear una se revoca la anterior —
+// es decir, si Sofía se queda muda. Esto evita tener que averiguarlo con el
+// bot en producción: el que sabe la llave sigue siendo el Worker, y quien
+// extrae solo le pide páginas.
+//
+// Quién hace el trabajo. Este endpoint NO recorre nada: traduce UNA llamada y
+// devuelve lo que Zenvia conteste, sin tocarlo. El recorrido completo (las 61
+// ventanas de 30 días, el cursor, los reintentos, el archivo en disco) lo hace
+// scripts/zenvia-export.mjs en la máquina de JP. Es a propósito: recorrer casi
+// cinco años desde un Worker choca contra el límite de subrequests por
+// invocación, y el resultado no tendría dónde caer.
+//
+// Por qué es de solo lectura, y por qué eso importa. La misma llave que lee
+// conversaciones puede ARCHIVAR casos, TRANSFERIR prospectos y MANDARLE
+// MENSAJES a pacientes. Un pasamanos que acepte cualquier ruta le regala todo
+// eso a quien tenga el secreto. Por eso: solo GET, y solo las rutas de la
+// lista blanca de abajo. No hay forma de pedir una escritura desde acá, ni
+// siquiera equivocándose.
+//
+// Nace cerrado. Si EXPORT_TRIGGER_SECRET no está puesto, contesta 404 como si
+// la ruta no existiera. O sea que se puede desplegar el código tranquilo y
+// decidir después si se habilita; y cuando la migración termine, basta con
+// borrar el secreto para apagarlo sin volver a tocar el código:
+//   npx wrangler secret delete EXPORT_TRIGGER_SECRET
+const EXPORT_RUTAS_PERMITIDAS = [
+  // Los dos que hacen el trabajo grueso: contactos y mensajes, paginados.
+  /^\/prospects$/,
+  /^\/prospects\/interactions$/,
+  /^\/prospects\/interactions\/updated$/,
+  // Un contacto suelto y su hilo, para revisar casos puntuales.
+  /^\/prospect\/[A-Za-z0-9_-]{1,64}$/,
+  /^\/prospect\/[A-Za-z0-9_-]{1,64}\/interactions$/,
+  // Catálogos: sin esto los ids de grupo y de agente no se pueden leer.
+  /^\/groups$/,
+  /^\/groups\/by-level$/,
+  /^\/agents$/,
+  /^\/as-user\/labels$/,
+  /^\/archiving-reasons$/,
+  /^\/as-user\/archiving-reasons$/,
+  /^\/messaging\/channels$/,
+  /^\/industries$/,
+  /^\/leads\/categories$/,
+  // Para que el script pueda comprobar la llave antes de empezar.
+  /^\/checkCredentials$/,
+];
+
+async function handleExportZenvia(request, env) {
+  // Sin secreto configurado el endpoint no existe. Un 404 y no un 401: no
+  // tiene sentido anunciar que acá hay una puerta.
+  if (!env.EXPORT_TRIGGER_SECRET) return new Response("Not found", { status: 404 });
+
+  if (request.headers.get("x-export-secret") !== env.EXPORT_TRIGGER_SECRET) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401, headers: { "content-type": "application/json" },
+    });
+  }
+
+  const url = new URL(request.url);
+  const ruta = url.searchParams.get("ruta") || "";
+  if (!EXPORT_RUTAS_PERMITIDAS.some((r) => r.test(ruta))) {
+    return new Response(JSON.stringify({
+      error: "Ruta no permitida",
+      detalle: "Este pasamanos es de solo lectura y solo acepta las rutas de consulta de Zenvia.",
+      ruta,
+    }), {
+      status: 403,
+      headers: {
+        "content-type": "application/json",
+        // Zenvia también contesta 403 cuando la llave no sirve, así que sin
+        // esta cabecera un 403 a secas es ambiguo: no se sabe si lo frenó la
+        // lista blanca de acá o si la petición llegó a Zenvia y la rechazó.
+        "x-export-bloqueado": "lista-blanca",
+      },
+    });
+  }
+
+  // Se reenvían los parámetros del script (createdAfter, limit, before...) y
+  // se pone la llave acá. Si el que llama manda su propio api-key, se ignora:
+  // la llave la elige el Worker y nadie más.
+  const destino = new URL(ZENVIA_API_BASE + ruta);
+  for (const [k, v] of url.searchParams) {
+    if (k === "ruta" || k === "api-key") continue;
+    destino.searchParams.append(k, v);
+  }
+  destino.searchParams.set("api-key", env.ZENVIA_API_KEY);
+
+  try {
+    const res = await fetchWithTimeout(destino.toString(), { headers: { accept: "application/json" } }, 30000);
+    const cuerpo = await res.text();
+    // Se devuelve el estado de Zenvia tal cual (incluido un 429) para que el
+    // script de afuera reintente con su propia espera, en vez de que acá se
+    // disfrace de éxito un error.
+    return new Response(cuerpo, {
+      status: res.status,
+      headers: { "content-type": res.headers.get("content-type") || "application/json" },
+    });
+  } catch (e) {
+    return new Response(JSON.stringify({ error: "Zenvia no respondió", detalle: String(e.message).slice(0, 300) }), {
+      status: 502, headers: { "content-type": "application/json" },
+    });
+  }
 }
 
 // GET /stats/handoff-threads — los hilos completos de una muestra de casos ya
