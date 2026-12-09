@@ -56,3 +56,11 @@ id = "94958807d92548389718c4036ea1b178"
 #   wrangler secret put CLEANUP_TRIGGER_SECRET  # protects POST /cleanup/scan-and-warn
 #   wrangler secret put SEND_TRIGGER_SECRET     # protects POST /send/birthday
 #   wrangler secret put BIRTHDAY_TEMPLATE_ID    # Zenvia templateId, set once the birthday template is approved
+#
+# EXPORT_TRIGGER_SECRET protege GET /export/zenvia, el pasamanos de solo
+# lectura que se usa para extraer el histórico de cara a la migración de CRM.
+# NO está puesto a propósito: mientras falte, el endpoint contesta 404 y es
+# como si no existiera. Se pone el día que se corre la extracción y se borra
+# al terminar (`wrangler secret delete EXPORT_TRIGGER_SECRET`), que es la
+# forma de apagarlo sin volver a desplegar:
+#   wrangler secret put EXPORT_TRIGGER_SECRET
