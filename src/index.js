@@ -743,6 +743,10 @@ export default {
       return handleHandoffThreads(request, env);
     }
 
+    if (request.method === "GET" && url.pathname === "/stats/entregas") {
+      return handleEntregas(request, env);
+    }
+
     // Pasamanos de solo lectura a Zenvia para la migración. Inerte mientras
     // EXPORT_TRIGGER_SECRET no esté puesto. Ver handleExportZenvia.
     if (request.method === "GET" && url.pathname === "/export/zenvia") {
@@ -6938,6 +6942,10 @@ async function handleHandoffThreads(request, env) {
           es_asesor: m.performer !== "integration" && id !== SOFIA_AGENT_ID,
           despues_del_traspaso: Number.isFinite(t) && Number.isFinite(corte) && t > corte,
           texto: String(m.content || m.body || "").trim() || (m.attachment ? "[adjunto]" : "[vacío]"),
+          // Lo que Zenvia dice sobre la ENTREGA, no sobre el envío. null = el
+          // campo no vino. Ver handleEntregas() para por qué no se puede leer
+          // sin su grupo de control.
+          entregado: typeof m.delivered === "boolean" ? m.delivered : null,
         };
       })
       .filter(Boolean)
@@ -6958,6 +6966,200 @@ async function handleHandoffThreads(request, env) {
     truncado: traspasos.length === TOPE_FILAS,
     resumen,
     casos,
+  }, null, 2), { status: 200, headers: { "content-type": "application/json" } });
+}
+
+// ---------------------------------------------------------------------------
+// GET /stats/entregas — de los mensajes que salen, ¿cuáles llegan?
+// ---------------------------------------------------------------------------
+//
+// El 2026-12-17 el equipo avisó de que "los mensajes no salen" y desde acá todo
+// se veía sano: cero errores en el Worker, Zenvia aceptando cada envío, y las
+// 185 conversaciones de las últimas 12 h terminando con una respuesta de Sofía.
+// La captura del panel mostró por qué no se veía: el mensaje salía con el reloj
+// de "pendiente" al lado y la ventana de sesión ABIERTA ("24 horas restantes").
+// Zenvia acepta el POST y la entrega se traba después, donde este Worker ya no
+// estaba mirando.
+//
+// sendChannelMessage() solo comprueba que la respuesta del POST sea ok, y eso
+// significa "Zenvia lo recibió", no "la paciente lo tiene". Lo segundo consta
+// únicamente en output.message.delivered de cada interacción, y no lo leía
+// nadie: ni buscarRespuestaHumana() —que por eso llena respondido_en con
+// mensajes que pueden no haber llegado— ni el hilo de /stats/handoff-threads.
+//
+// EL GRUPO DE CONTROL ES LA PARTE QUE IMPORTA. No sabemos si Zenvia mantiene
+// `delivered` al día: en el paquete entrante de un webhook viene en false hasta
+// para los mensajes DE la paciente, donde no significa nada. Así que este
+// endpoint no se cree el campo. Mide aparte los mensajes salientes a los que la
+// paciente contestó DESPUÉS: ésos llegaron, lo prueba la respuesta. Si en ese
+// grupo `delivered` sale true, el campo sirve y el resto de la cuenta vale. Si
+// sale false, el campo no sirve en esta cuenta y la respuesta lo dice, en vez
+// de reportar una avería que nadie podría confirmar. Un indicador que no se
+// puede falsear no sirve para decidir nada.
+//
+// Solo lectura: no escribe en Supabase, no le escribe a nadie, no transfiere.
+// Protegido con el mismo secreto que /stats/conversion porque devuelve
+// identificadores de pacientes.
+//
+//   ?horas=4    ventana hacia atrás desde ahora (1 a 48, por defecto 4)
+//   ?lote=0     qué tanda de hilos traer
+//
+// Sale en lotes por lo mismo que handleHandoffThreads: cada hilo cuesta un
+// subrequest a Zenvia y el techo por invocación ronda los 60.
+const ENTREGAS_POR_LOTE = 20;
+
+async function handleEntregas(request, env) {
+  if (!env.STATS_TRIGGER_SECRET || request.headers.get("x-stats-secret") !== env.STATS_TRIGGER_SECRET) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  const url = new URL(request.url);
+  const horas = Math.min(Math.max(parseInt(url.searchParams.get("horas") || "4", 10) || 4, 1), 48);
+  const lote = Math.max(parseInt(url.searchParams.get("lote") || "0", 10) || 0, 0);
+
+  const desdeMs = Date.now() - horas * 3600_000;
+  const desdeUtc = new Date(desdeMs).toISOString();
+
+  const headers = {
+    apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
+  };
+
+  // Tope explícito y reportado en la respuesta: el 1.000 silencioso de PostgREST
+  // ya se pagó caro una vez en /stats/conversion.
+  const TOPE_FILAS = 500;
+  const resC = await fetchWithTimeout(
+    `${env.SUPABASE_URL}/rest/v1/sofia_conversations` +
+      `?updated_at=gte.${desdeUtc}&prospect_id=not.is.null` +
+      `&select=prospect_id,channel,updated_at` +
+      `&order=updated_at.desc&limit=${TOPE_FILAS}`,
+    { headers }
+  );
+  if (!resC.ok) {
+    return new Response(JSON.stringify({ error: `Error leyendo sofia_conversations: ${resC.status}` }), {
+      status: 502,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  const conversaciones = await resC.json();
+  if (!Array.isArray(conversaciones)) {
+    return new Response(JSON.stringify({ error: "Respuesta inesperada de Supabase" }), {
+      status: 502,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  const tanda = conversaciones.slice(lote * ENTREGAS_POR_LOTE, (lote + 1) * ENTREGAS_POR_LOTE);
+
+  const vacio = () => ({ salientes: 0, entregados: 0, pendientes: 0, sin_dato: 0 });
+  const porQuien = { sofia: vacio(), asesor: vacio() };
+  const porCanal = {};
+  // El grupo de control: salientes a los que la paciente contestó después.
+  const control = vacio();
+  const ejemplos = [];
+  let noSePudoLeer = 0;
+
+  for (const conv of tanda) {
+    const res = await fetchWithTimeout(
+      `${ZENVIA_API_BASE}/prospect/${conv.prospect_id}/interactions?api-key=${env.ZENVIA_API_KEY}`
+    ).catch(() => null);
+    const interacciones = res?.ok ? await res.json().catch(() => null) : null;
+    if (!Array.isArray(interacciones)) {
+      // Mismo criterio que buscarRespuestaHumana(): sin poder mirar no se
+      // concluye nada. Un 502 de Zenvia no es un mensaje sin entregar.
+      noSePudoLeer++;
+      continue;
+    }
+
+    const mensajes = interacciones
+      .map((it) => {
+        const m = it.output?.message;
+        if (!m) return null;
+        const t = Date.parse(it.createdAt);
+        if (!Number.isFinite(t)) return null;
+        return {
+          t,
+          entrante: m.performer === "integration",
+          deSofia: (it.agentId ?? it.agent?.id ?? null) === SOFIA_AGENT_ID,
+          entregado: typeof m.delivered === "boolean" ? m.delivered : null,
+        };
+      })
+      .filter(Boolean);
+
+    // "La paciente contestó después" se decide contra el ÚLTIMO mensaje suyo
+    // del hilo: cualquier saliente anterior a esa hora llegó, porque provocó
+    // respuesta.
+    const ultimoEntrante = mensajes.reduce((max, m) => (m.entrante && m.t > max ? m.t : max), 0);
+
+    for (const m of mensajes) {
+      if (m.entrante) continue;
+      if (m.t < desdeMs) continue; // el hilo trae su historia entera; aquí solo interesa la ventana
+
+      const quien = m.deSofia ? "sofia" : "asesor";
+      const estado = m.entregado === true ? "entregados" : m.entregado === false ? "pendientes" : "sin_dato";
+
+      porQuien[quien].salientes++;
+      porQuien[quien][estado]++;
+
+      const canal = conv.channel || "(sin canal)";
+      if (!porCanal[canal]) porCanal[canal] = vacio();
+      porCanal[canal].salientes++;
+      porCanal[canal][estado]++;
+
+      if (m.t < ultimoEntrante) {
+        control.salientes++;
+        control[estado]++;
+      }
+
+      if (estado === "pendientes" && ejemplos.length < 15) {
+        ejemplos.push({
+          prospect_id: conv.prospect_id,
+          canal,
+          de: quien,
+          cuando: new Date(m.t).toISOString(),
+          la_paciente_contesto_despues: m.t < ultimoEntrante,
+        });
+      }
+    }
+  }
+
+  // El veredicto sobre el campo va ANTES que cualquier cifra de averías, porque
+  // sin él esas cifras no se pueden leer. Con menos de 10 casos probados no se
+  // dice nada: es exactamente el tamaño de muestra con el que uno se convence
+  // de lo que ya creía.
+  let veredicto;
+  if (control.salientes < 10) {
+    veredicto =
+      "Muestra insuficiente (menos de 10 mensajes con respuesta posterior). " +
+      "No se concluye nada: ampliar ?horas= o pedir el siguiente lote.";
+  } else if (control.entregados / control.salientes >= 0.9) {
+    veredicto =
+      "El campo sirve: de los mensajes que PROBADAMENTE llegaron (la paciente " +
+      "contestó después), el " + Math.round(100 * control.entregados / control.salientes) +
+      "% figura como entregado. Las cifras de abajo se pueden leer.";
+  } else {
+    veredicto =
+      "El campo NO sirve en esta cuenta: de los mensajes que PROBADAMENTE " +
+      "llegaron, solo el " + Math.round(100 * control.entregados / control.salientes) +
+      "% figura como entregado. No se concluye nada de las cifras de abajo.";
+  }
+
+  return new Response(JSON.stringify({
+    ventana_horas: horas,
+    desde: desdeUtc,
+    lote,
+    conversaciones_en_la_ventana: conversaciones.length,
+    truncado: conversaciones.length === TOPE_FILAS,
+    hilos_en_este_lote: tanda.length,
+    faltan_lotes: (lote + 1) * ENTREGAS_POR_LOTE < conversaciones.length,
+    hilos_que_no_se_pudieron_leer: noSePudoLeer,
+    control_de_confiabilidad: { ...control, veredicto },
+    salientes_por_quien: porQuien,
+    salientes_por_canal: porCanal,
+    ejemplos_pendientes: ejemplos,
   }, null, 2), { status: 200, headers: { "content-type": "application/json" } });
 }
 
