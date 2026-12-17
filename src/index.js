@@ -1246,6 +1246,32 @@ function conNotaDeAnuncio(mensajes, anuncio, procedureInterest) {
   return copia;
 }
 
+// El clasificador necesitaba el mismo dato que la respuesta y no lo recibía.
+// La nota de arriba se le pega al historial que va al modelo que CONTESTA
+// (historyParaClaude), pero el que clasifica recibe la sesión guardada, sin la
+// nota — y guardarla ahí estaría mal, porque la paciente no escribió eso.
+//
+// Resultado medido del 7 al 17 de diciembre de 2026: 19 conversaciones donde
+// Sofía contestó nombrando el tratamiento ("le cuento sobre Preservé, la
+// técnica que vio en el anuncio") y la fila quedó en sin_clasificar, porque
+// Haiku solo veía "¿Cómo me ayuda este tratamiento?" y ahí no hay nada que
+// clasificar. Son ~2 por día, todas por WhatsApp (por Messenger el anuncio no
+// llega), y ensucian justo el indicador con el que se mide si el arreglo del
+// anuncio sirvió: lo lee de procedure_code, que lo escribe el clasificador.
+//
+// El prompt del clasificador YA pide este dato ("cualquier contexto de origen
+// del lead, como un anuncio de Meta/Facebook/Instagram, si aparece ahí"): lo
+// único que faltaba era ponerlo ahí. Por eso no se toca el prompt.
+//
+// Mismo criterio que conNotaDeAnuncio, y por la misma razón: cuando ya se sabe
+// el procedimiento no se manda, para no empujar la clasificación de vuelta al
+// tema del clic si la conversación ya se movió a otro.
+function anuncioParaClasificar(anuncio, procedureInterest) {
+  if (!anuncio) return null;
+  if (yaSabemosElProcedimiento(procedureInterest)) return null;
+  return anuncio;
+}
+
 // ---------------------------------------------------------------------------
 // Core processing
 // ---------------------------------------------------------------------------
@@ -1707,6 +1733,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       prospectId,
       history,
       escalationReason: limitReasonText,
+      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureInterest),
     });
     const traspasoTope = await transferToNextAgentInPool(env, prospectId, { phoneHash });
     await registrarHandoff(env, {
@@ -1850,6 +1877,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       prospectId,
       history,
       escalationReason: "falla_tecnica_claude",
+      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureInterest),
     });
     const traspasoFalla = await transferToNextAgentInPool(env, prospectId, { phoneHash });
     await registrarHandoff(env, {
@@ -2119,7 +2147,8 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     // Se clasifica igual, para que el tratamiento y el sentimiento queden
     // guardados y la conversación aparezca bien en el dashboard desde la noche.
     const availableLabels = await getAvailableLabels(env);
-    agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels);
+    agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels,
+      anuncioParaClasificar(anuncio, conversationState.procedureInterest));
     if (agility.label) await addLabelToProspect(env, prospectId, agility.label);
     console.log("SOFIA_TRASPASO_DIFERIDO", JSON.stringify({
       prospectId, motivo: escalation_reason, yaEstabaPendiente,
@@ -2132,7 +2161,8 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     // Se clasifica igual que en cualquier turno de escalación, para que el
     // tratamiento y el sentimiento queden guardados desde ya.
     const availableLabels = await getAvailableLabels(env);
-    agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels);
+    agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels,
+      anuncioParaClasificar(anuncio, conversationState.procedureInterest));
     if (agility.label) await addLabelToProspect(env, prospectId, agility.label);
     console.log("SOFIA_ESCALACION_EN_ESPERA", JSON.stringify({ prospectId, motivo: escalation_reason }));
   } else if (escalarAhora) {
@@ -2151,6 +2181,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       prospectId,
       history: updatedHistory,
       escalationReason: motivoEscalacion,
+      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureInterest),
     });
     const traspaso = await transferToNextAgentInPool(env, prospectId, { phoneHash });
     await registrarHandoff(env, {
@@ -2267,7 +2298,8 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
         }));
       }
       const availableLabels = await getAvailableLabels(env);
-      agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels);
+      agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels,
+        anuncioParaClasificar(anuncio, conversationState.procedureInterest));
       if (agility.label) {
         await addLabelToProspect(env, prospectId, agility.label);
       }
@@ -4948,7 +4980,7 @@ function calcularIMC(medidas) {
   return Number.isFinite(imc) && imc >= 10 && imc <= 80 ? Math.round(imc * 10) / 10 : null;
 }
 
-async function classifyEscalationWithHaiku(env, history, availableLabels) {
+async function classifyEscalationWithHaiku(env, history, availableLabels, anuncio = null) {
   try {
     const labelsContext = availableLabels.map((l) => `${l.key}: ${l.name}`).join("\n");
     const transcript = history
@@ -5020,6 +5052,11 @@ async function classifyEscalationWithHaiku(env, history, availableLabels) {
               `Etiquetas disponibles (usa el key exacto, columna izquierda):\n${labelsContext}\n\n` +
               (firstPatientMessage
                 ? `Primer mensaje del paciente en esta conversación (la señal más confiable de su interés de origen):\n${firstPatientMessage}\n\n`
+                : "") +
+              (anuncio
+                ? `Anuncio desde el que el paciente escribió (contexto de origen, NO es un mensaje suyo; ` +
+                  `es lo que acababa de ver al hacer clic). Si su mensaje señala algo sin nombrarlo ` +
+                  `—"este tratamiento", "esta cirugía", "el precio"— se refiere a esto:\n"${anuncio.texto}"\n\n`
                 : "") +
               `Conversación completa:\n${transcript}`,
           },
@@ -5180,10 +5217,10 @@ function yaSabemosElProcedimiento(procedureInterest) {
   return p !== "" && !PROCEDIMIENTO_GENERICO.test(p);
 }
 
-async function runEscalationAgility(env, { prospectId, history, escalationReason }) {
+async function runEscalationAgility(env, { prospectId, history, escalationReason, anuncio = null }) {
   try {
     const labels = await getAvailableLabels(env);
-    const classification = await classifyEscalationWithHaiku(env, history, labels);
+    const classification = await classifyEscalationWithHaiku(env, history, labels, anuncio);
     if (classification.label) {
       await addLabelToProspect(env, prospectId, classification.label);
     }
