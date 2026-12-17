@@ -2837,3 +2837,68 @@ escribir solo si viene, nunca pisar con vacío.
   `cecmarketing/functions/api/chat.js`.
 - Al dashboard hay que pedirle los insights de Meta a `level=ad`, no
   `level=campaign` como hoy, para tener IDs de anuncio.
+
+## 5w. "Respondido" no era "entregado" — `GET /stats/entregas` (2026-12-17)
+
+El equipo avisó de que "los mensajes no salen". Desde el Worker **todo se veía
+sano**: cero errores en tres días, Zenvia aceptando cada envío, un solo
+`send_failed` en 21 días, y las 185 conversaciones de las últimas 12 horas
+terminando con una respuesta de Sofía.
+
+Lo resolvió una captura del panel de Zenvia: el mensaje de Sofía con el **reloj
+de "pendiente"** al lado, y el aviso de Zenvia diciendo *"24 horas restantes en
+esta sesión"*. O sea, la ventana de WhatsApp estaba ABIERTA y aun así no se
+entregaba. **Zenvia acepta el POST y la entrega se traba después**, en un punto
+que este Worker no miraba.
+
+### Por qué no se veía
+
+`sendChannelMessage()` comprueba que la respuesta del POST sea `ok`. Eso
+significa *"Zenvia lo recibió"*, no *"la paciente lo tiene"*. Lo segundo consta
+únicamente en `output.message.delivered` de cada interacción, y no lo leía
+nadie:
+
+- `buscarRespuestaHumana()` toma el primer mensaje saliente posterior al
+  traspaso y con eso llena `respondido_en` / `respondido_por`. **Un mensaje de
+  asesor que WhatsApp nunca entregó se cuenta como "respondido", con su hora.**
+  Todos los tiempos de respuesta de las auditorías anteriores incluyen mensajes
+  que pueden no haber llegado.
+- El hilo de `/stats/handoff-threads` armaba cada mensaje con
+  `cuando / de / es_asesor / despues_del_traspaso / texto` y botaba el resto.
+  Ahora lleva también `entregado`.
+
+### El grupo de control, que es la parte que importa
+
+No sabemos si Zenvia mantiene `delivered` al día: **en el paquete entrante de un
+webhook viene en `false` hasta para los mensajes DE la paciente**, donde no
+significa nada. Por eso el endpoint no se cree el campo.
+
+Mide aparte los mensajes salientes a los que la paciente **contestó después**:
+ésos llegaron, lo prueba la respuesta. Si en ese grupo `delivered` sale `true`,
+el campo sirve y el resto de la cuenta vale; si sale `false`, el campo no sirve
+en esta cuenta y la respuesta **lo dice**, en vez de reportar una avería que
+nadie podría confirmar. Con menos de 10 casos probados no se concluye nada.
+
+### Uso
+
+```
+GET /stats/entregas?horas=4&lote=0
+x-stats-secret: $STATS_TRIGGER_SECRET
+```
+
+`horas` de 1 a 48 (por defecto 4). Sale en lotes de 20 hilos por lo mismo que
+`/stats/handoff-threads`: cada hilo cuesta un subrequest a Zenvia. Solo lectura
+— no escribe en Supabase, no le escribe a nadie y no transfiere.
+
+Devuelve `control_de_confiabilidad` (con su veredicto en palabras),
+`salientes_por_quien` (Sofía contra asesores, que es la comparación que el
+equipo pidió), `salientes_por_canal` y hasta 15 `ejemplos_pendientes` con
+`prospect_id` y hora — que es justo lo que Zenvia pide para rastrear un caso.
+
+### Lo medido ese día, sin el endpoint
+
+Con el proxy de "la paciente volvió a escribir", ventana 12:00–16:00 contra los
+8 días anteriores: WhatsApp **55%** contra un piso de 67% y un techo de 81%;
+Facebook **0 de 5** contra 33–67%. Degradado en los **dos** canales a la vez, lo
+que apunta a Zenvia y no a Meta. Zenvia no declaró incidente ese día. No fue
+caída total: a las 16:05 todavía había pacientes recibiendo y contestando.
