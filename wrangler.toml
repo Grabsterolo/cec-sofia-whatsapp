@@ -36,12 +36,21 @@ compatibility_date = "2026-07-01"
 [triggers]
 crons = ["*/20 * * * *", "5,20,35,50 * * * *"]
 
-# Ya no se usa en el código (2026-08-20): la deduplicación de entregas
-# repetidas de webhook se movió a Postgres (tabla sofia_interaction_dedup,
-# ver claimInteraction() en src/index.js) porque KV no ofrece
-# compare-and-swap y dos entregas concurrentes del mismo interactionId
-# podían colarse ambas. Se deja el binding declarado (no hace daño) por si
-# se decide borrar el namespace de Cloudflare más adelante.
+# ⚠ SÍ SE USA — NO BORRAR EL NAMESPACE. El nombre quedó viejo, el binding no.
+#
+# Para lo que dice el nombre (deduplicar entregas repetidas de webhook) ya no se
+# usa: eso se movió a Postgres el 2026-08-20 (tabla sofia_interaction_dedup, ver
+# claimInteraction() en src/index.js) porque KV no ofrece compare-and-swap y dos
+# entregas concurrentes del mismo interactionId podían colarse ambas.
+#
+# Desde el 2026-12-18 guarda otra cosa: el caché del contenido de sofia_config
+# (prompt + base de conocimiento + criterios, unos 214 KB), con clave
+# sofia_config_contenido:v{contenido_version} y 7 días de expiración. Ver
+# loadSofiaConfig() en src/index.js. Sin esto, cada isolate recién nacido le
+# vuelve a pedir los 214 KB a Supabase y se agota el egress del plan gratis.
+#
+# Borrar el namespace no rompe a Sofía —hay fallback a Supabase— pero devuelve
+# el problema que ese caché resuelve.
 [[kv_namespaces]]
 binding = "SOFIA_DEDUP"
 id = "94958807d92548389718c4036ea1b178"

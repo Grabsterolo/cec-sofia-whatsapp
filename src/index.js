@@ -3034,13 +3034,74 @@ async function elEquipoLaDescarto(env, phoneHash) {
 // RAG + Claude (mirrors functions/api/chat.js in cecmarketing)
 // ---------------------------------------------------------------------------
 
-const CONFIG_BASE =
-  "system_prompt,knowledge_base,whatsapp_enabled,followup_enabled,atencion_nocturna_enabled";
-const CONFIG_PRECLASIFICACION =
-  "preclasificacion_enabled,preclasificacion_procedimientos,preclasificacion_criterios";
+// Lo que se lee EN CADA MENSAJE: cuatro interruptores y el número de versión
+// del contenido. Unos cien bytes.
+//
+// Los interruptores se leen en vivo a propósito y no se cachean NUNCA: apretar
+// el freno desde el dashboard tiene que cortar el mensaje siguiente, no el de
+// dentro de un rato. Ese es justamente el punto de partir la lectura en dos.
+const CONFIG_LIVIANA =
+  "whatsapp_enabled,followup_enabled,atencion_nocturna_enabled,preclasificacion_enabled,contenido_version";
 
-async function loadSofiaConfig(env) {
-  const leer = async (select) => {
+// Lo pesado, que se lee UNA VEZ POR VERSIÓN y queda cacheado: 214 KB entre los
+// cuatro campos (66 KB de prompt, 142 KB de base de conocimiento, 5 KB de
+// criterios).
+//
+// POR QUÉ EXISTE ESTE CACHÉ. Hasta el 2026-12-18 esta función se traía los
+// 214 KB en cada mensaje entrante y en cada barrido de seguimiento: unas 1.060
+// lecturas al día, ~230 MB diarios, cerca de 7 GB al mes. El plan gratis de
+// Supabase son 5 GB de egress y el límite empezó a aplicarse el 2 de enero de
+// 2027, así que esta sola función se comía el plan entero. Ahora el contenido
+// se lee una vez por cada cambio de la base, no una vez por paciente.
+const CONFIG_CONTENIDO =
+  "system_prompt,knowledge_base,preclasificacion_procedimientos,preclasificacion_criterios";
+
+// INTENTOS EN CASCADA, Y NO ES PARANOIA.
+//
+// Si una columna todavía no existe en la base, PostgREST no la devuelve vacía:
+// rechaza el SELECT ENTERO con un 400. Y el camino de error de esta función
+// devuelve system: "", o sea que Sofía seguiría contestando SIN PROMPT a todas
+// las pacientes.
+//
+// Con los intentos en cascada, el orden entre la migración y el despliegue deja
+// de importar: cada lista va de "todo" a "lo mínimo que ya existía", y se usa
+// la primera que la base acepte. El costo es un request de más por mensaje
+// mientras falte una migración, y nada cuando están todas.
+const INTENTOS_LIVIANA = [
+  CONFIG_LIVIANA,
+  // Sin contenido_version: falta la migración del 2026-12-18. Se vuelve a leer
+  // lo pesado en cada mensaje, exactamente como antes de este cambio.
+  "whatsapp_enabled,followup_enabled,atencion_nocturna_enabled,preclasificacion_enabled",
+  // Sin preclasificacion_enabled: una base más vieja todavía.
+  "whatsapp_enabled,followup_enabled,atencion_nocturna_enabled",
+];
+const INTENTOS_CONTENIDO = [
+  CONFIG_CONTENIDO,
+  "system_prompt,knowledge_base",
+];
+
+const CONFIG_KV_PREFIJO = "sofia_config_contenido:v";
+const CONFIG_KV_TTL = 7 * 24 * 60 * 60; // 7 días
+
+// CACHÉ DE NIVEL 1: la memoria de este isolate. Sobrevive de un mensaje al
+// siguiente mientras Cloudflare no lo recicle, que es casi siempre dentro de
+// una misma hora cargada. Cuesta cero y no sale de la máquina.
+//
+// El nivel 2 es KV (SOFIA_DEDUP), que cubre los isolates recién nacidos: sin
+// él, cada arranque en frío volvería a pedirle los 214 KB a Supabase.
+//
+// { version, contenido }
+let contenidoEnMemoria = null;
+
+const CONTENIDO_VACIO = {
+  system: "",
+  knowledge_base: "",
+  preclasificacion_procedimientos: [],
+  preclasificacion_criterios: "",
+};
+
+async function leerConfig(env, intentos) {
+  for (const select of intentos) {
     const res = await fetch(
       `${env.SUPABASE_URL}/rest/v1/sofia_config?select=${select}&limit=1`,
       {
@@ -3050,43 +3111,118 @@ async function loadSofiaConfig(env) {
         },
       }
     );
-    return res.ok ? await res.json() : null;
-  };
+    if (res.ok) return (await res.json())[0] ?? {};
+  }
+  return null;
+}
 
-  // DOS INTENTOS, Y NO ES PARANOIA.
-  //
-  // Si las columnas de la preclasificación todavía no existen en la base,
-  // PostgREST no devuelve esas columnas vacías: rechaza el SELECT ENTERO con
-  // un 400. Y el camino de error de esta función devuelve `system: ""`, o sea
-  // que Sofía seguiría contestando SIN PROMPT a todas las pacientes.
-  //
-  // Con el segundo intento, el orden entre la migración y el despliegue deja
-  // de importar: si las columnas no están, se sigue con las de siempre y el
-  // flujo nuevo queda apagado, que es exactamente lo que corresponde. El costo
-  // es un request de más por mensaje mientras la migración no esté corrida.
-  let data = await leer(`${CONFIG_BASE},${CONFIG_PRECLASIFICACION}`);
-  if (data === null) data = await leer(CONFIG_BASE);
-  if (data === null) return { system: "", knowledge_base: "", whatsapp_enabled: true, followup_enabled: false, atencion_nocturna_enabled: false, preclasificacion_enabled: false, preclasificacion_procedimientos: [], preclasificacion_criterios: "" };
+// Los mismos defaults de siempre, en un solo lugar: lo que no venga se trata
+// como vacío, nunca como undefined, porque buildSystemBlocks() recibe estos
+// valores tal cual.
+function normalizarContenido(fila) {
   return {
-    system: data[0]?.system_prompt || "",
-    knowledge_base: data[0]?.knowledge_base || "",
-    whatsapp_enabled: data[0]?.whatsapp_enabled ?? true,
+    system: fila?.system_prompt || "",
+    knowledge_base: fila?.knowledge_base || "",
+    preclasificacion_procedimientos: Array.isArray(fila?.preclasificacion_procedimientos)
+      ? fila.preclasificacion_procedimientos
+      : [],
+    preclasificacion_criterios: fila?.preclasificacion_criterios || "",
+  };
+}
+
+async function cargarContenido(env, version) {
+  // Sin número de versión no hay caché posible: se lee de Supabase como
+  // siempre. Pasa mientras la migración no esté corrida, o si la lectura de los
+  // interruptores falló. Servir contenido cacheado sin poder comprobar que sigue
+  // vigente sería el único error de este diseño que no se nota: Sofía
+  // contestaría bien, con el prompt de la semana pasada, y nadie lo sabría.
+  if (version === null) {
+    const fila = await leerConfig(env, INTENTOS_CONTENIDO);
+    console.log(`config cache: sin version, lectura directa (${fila === null ? "falló" : "ok"})`);
+    return fila === null ? null : normalizarContenido(fila);
+  }
+
+  if (contenidoEnMemoria?.version === version) {
+    console.log(`config cache hit (memoria) v${version}`);
+    return contenidoEnMemoria.contenido;
+  }
+
+  const clave = `${CONFIG_KV_PREFIJO}${version}`;
+  try {
+    const cacheado = await env.SOFIA_DEDUP?.get(clave, { type: "json" });
+    if (cacheado) {
+      contenidoEnMemoria = { version, contenido: cacheado };
+      console.log(`config cache hit (kv) v${version}`);
+      return cacheado;
+    }
+  } catch (err) {
+    // KV caído no puede dejar a Sofía sin prompt: se sigue a Supabase.
+    console.error(`config cache: KV no respondió para v${version}, se lee de Supabase`, err);
+  }
+
+  console.log(`config cache miss v${version}, leyendo el contenido de Supabase`);
+  const fila = await leerConfig(env, INTENTOS_CONTENIDO);
+  if (fila === null) return null;
+  const contenido = normalizarContenido(fila);
+  contenidoEnMemoria = { version, contenido };
+  try {
+    // Se espera a propósito en vez de dejarlo suelto: solo ocurre cuando la
+    // versión cambió (un puñado de veces al mes), y si no se espera Cloudflare
+    // puede cancelar la escritura al cerrar el request. Un put perdido no rompe
+    // nada, pero deja a todos los isolates nuevos pagando los 214 KB.
+    await env.SOFIA_DEDUP?.put(clave, JSON.stringify(contenido), { expirationTtl: CONFIG_KV_TTL });
+  } catch (err) {
+    console.error(`config cache: no se pudo guardar v${version} en KV`, err);
+  }
+  return contenido;
+}
+
+async function loadSofiaConfig(env) {
+  const flags = await leerConfig(env, INTENTOS_LIVIANA);
+
+  // contenido_version es bigint y PostgREST lo manda como número, pero el
+  // chequeo es explícito porque Number(null) es 0 y un 0 acá sería una versión
+  // falsa que el caché daría por buena.
+  const versionCruda = flags?.contenido_version;
+  const version =
+    versionCruda === null || versionCruda === undefined || !Number.isFinite(Number(versionCruda))
+      ? null
+      : Number(versionCruda);
+
+  let contenido = await cargarContenido(env, version);
+
+  // ÚLTIMO RECURSO. Si Supabase no contesta pero este isolate ya atendió algún
+  // mensaje, se usa lo último que se vio. Antes acá se devolvía system: "" y
+  // Sofía contestaba SIN PROMPT, que es el peor resultado posible de todo este
+  // archivo: un prompt viejo siempre es mejor que ninguno. No hace falta que la
+  // versión coincida — justamente no se la pudo leer.
+  if (contenido === null && contenidoEnMemoria) {
+    console.error(
+      `config cache: Supabase no contestó, se usa el contenido v${contenidoEnMemoria.version} que ya estaba en memoria`
+    );
+    contenido = contenidoEnMemoria.contenido;
+  }
+
+  return {
+    // system, knowledge_base, preclasificacion_procedimientos y
+    // preclasificacion_criterios: mismos nombres y mismos textos que antes.
+    // buildSystemBlocks() los recibe tal cual, así que el prompt que llega a
+    // Claude es byte por byte el de siempre y el prompt caching de Anthropic
+    // no se rompe.
+    ...(contenido ?? CONTENIDO_VACIO),
+    whatsapp_enabled: flags?.whatsapp_enabled ?? true,
     // Default false y no true: si la columna todavía no existe o la lectura
     // viene rara, lo seguro es NO escribirle a nadie. Al revés que
     // whatsapp_enabled, donde lo seguro es seguir contestando.
-    followup_enabled: data[0]?.followup_enabled ?? false,
-    // Se lee acá, junto con lo demás, en vez de con un request propio: la nota
+    followup_enabled: flags?.followup_enabled ?? false,
+    // Se lee junto con lo demás, en vez de con un request propio: la nota
     // nocturna la necesita en CADA mensaje de la noche, no solo cuando Sofía ya
     // decidió escalar. Ver notaNocturna().
-    atencion_nocturna_enabled: data[0]?.atencion_nocturna_enabled ?? false,
-    // Preclasificación quirúrgica. Los tres por defecto en "apagado": si la
-    // columna no existe todavía, o viene rara, lo seguro es que el flujo no
-    // exista para nadie. Ver bloqueDeCriterios().
-    preclasificacion_enabled: data[0]?.preclasificacion_enabled === true,
-    preclasificacion_procedimientos: Array.isArray(data[0]?.preclasificacion_procedimientos)
-      ? data[0].preclasificacion_procedimientos
-      : [],
-    preclasificacion_criterios: data[0]?.preclasificacion_criterios || "",
+    atencion_nocturna_enabled: flags?.atencion_nocturna_enabled ?? false,
+    // Preclasificación quirúrgica. Por defecto en "apagado": si la columna no
+    // existe todavía, o viene rara, lo seguro es que el flujo no exista para
+    // nadie. Ver bloqueDeCriterios().
+    preclasificacion_enabled: flags?.preclasificacion_enabled === true,
   };
 }
 
