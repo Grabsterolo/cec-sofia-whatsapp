@@ -1078,11 +1078,46 @@ async function extractInboundFromInteraction(interaction, env) {
 // con GET /stats/ctwa-shape. Se quita —o se convierte en la lectura real del
 // campo— apenas la pregunta esté contestada.
 
-// Dos redes, no una. La primera atrapa el bloque de texto que ya conocemos; la
-// segunda, los nombres que usa Meta cuando el dato viene como campo. Así cae
-// igual si Zenvia lo reenvía estructurado SIN el bloque de texto, que es justo
-// el caso que nos interesa y el que una sola red se perdería.
-const MARCAS_DE_ANUNCIO = /"(referral|ctwa_clid|ctwaClid|clid|source_id|sourceId|source_type|sourceType|source_url|sourceUrl|ad_id|adId|campaign_id|campaignId)"\s*:|Source:\s*Meta/i;
+// Tres redes, no una. La primera atrapa el bloque de texto que ya conocemos; la
+// segunda, los nombres que usa Meta cuando el dato viene como campo; la tercera,
+// el nombre que Zenvia usa de verdad. Así cae igual si Zenvia lo reenvía
+// estructurado SIN el bloque de texto, que es justo el caso que nos interesa y
+// el que una sola red se perdería.
+//
+// 2026-12-22 — LA TERCERA RED, Y POR QUÉ HACÍA FALTA.
+//
+// Las dos primeras llevaban un mes marcando CERO: 2.073 paquetes de muestra
+// entre el 22 de noviembre y el 22 de diciembre de 2026, ni uno solo guardado
+// como `ctwa_payload_anuncio`. Y no era que Zenvia no lo mandara: 106 de esos
+// 2.073 (5,1%) traen el anuncio en un objeto `channelInteraction`, así:
+//
+//   "channelInteraction": { "channelName": "whatsapp", "provider": null,
+//     "type": "ad", "action": "reply", "link": "https://fb.me/5kjiEeG03",
+//     "id": "52554243305787" }
+//
+// Ninguna de las dos redes busca esos nombres. Es EL MISMO error que cuenta el
+// comentario de abajo con `campaign` y `medium`, otra vez: se buscan los nombres
+// que usa Meta y Zenvia los renombra. Lo que salvó la medición fue la muestra
+// ciega del 2% — está puesta exactamente para esto, y funcionó.
+//
+// Se entra por la clave CON OBJETO (`: {`) y no por la clave sola: si algún día
+// Zenvia empieza a mandar `channelInteraction: null` en todos los paquetes, la
+// red pasaría de capturar el 5% a capturar el 100% del tráfico, y esta captura
+// no tiene muestreo. Tampoco se entra por `type` ni por `link`, que son los que
+// pueden volver a cambiar de nombre; con el objeto entero guardado se lee lo que
+// venga. Medido sobre los mismos 2.073: 106 filas por la clave con objeto, 105
+// por `type`, 105 por `link`. La diferencia es una fila y la queremos ver.
+//
+// El `id` de ese objeto es el identificador del anuncio en Meta: la pieza que
+// falta para cerrar el círculo campaña→paciente sin adivinar por nombre de
+// campaña. Acá NO se lee todavía — leerlo de verdad necesita una columna y su
+// migración. Esto solo deja de botar el paquete que lo trae.
+//
+// Lo que cuesta: la captura no muestrea, así que pasa de ~69 paquetes al día
+// (el 2% ciego) a unos 245. Cada uno lleva el teléfono y el mensaje de la
+// paciente adentro, y por eso `sofia_limpieza_de_mantenimiento()` los poda a los
+// 30 días; eso no cambia, pero ahora poda más.
+const MARCAS_DE_ANUNCIO = /"(referral|ctwa_clid|ctwaClid|clid|source_id|sourceId|source_type|sourceType|source_url|sourceUrl|ad_id|adId|campaign_id|campaignId)"\s*:|"channelInteraction"\s*:\s*\{|Source:\s*Meta/i;
 
 // Muestra ciega: 2% de TODO el tráfico, venga o no de anuncio. Es la guarda
 // contra el error más probable de este diagnóstico — que las dos redes de
