@@ -1049,7 +1049,56 @@ async function extractInboundFromInteraction(interaction, env) {
     console.error("UNRECOGNIZED_MESSAGE_SHAPE", JSON.stringify(interaction));
   }
 
-  return { text, phone, prospectId, interactionId: interaction.id, agentId, channel, attachment };
+  return {
+    text,
+    phone,
+    prospectId,
+    interactionId: interaction.id,
+    agentId,
+    channel,
+    attachment,
+    // El anuncio de ESTE mensaje. Va aparte del de prospect.leads[] porque no
+    // son el mismo dato — ver clicDeAnuncio().
+    clicDeAnuncio: clicDeAnuncio(message),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// El anuncio del que viene ESTE mensaje (2026-12-22)
+// ---------------------------------------------------------------------------
+//
+// Zenvia lo manda en interaction.output.message.channelInteraction:
+//
+//   { "channelName": "whatsapp", "provider": null, "type": "ad",
+//     "action": "reply", "link": "https://fb.me/72pDFp1mO",
+//     "id": "120249819152320467" }
+//
+// Ese `id` es el anuncio en Meta: probado el 22 de diciembre de 2026 contra la
+// cuenta de la agencia, 16 de 18 identificadores capturados resolvieron a su
+// conjunto de anuncios ("Always On - Mensajes Preservé", "Inyectables | FB &
+// IG", "Always On - MIA").
+//
+// POR QUÉ NO SE USA prospect.leads[].campaign, que también es un id de anuncio
+// y ya se leía: no dicen lo mismo. Sobre los 29 paquetes de anuncio capturados
+// ese día coinciden en 12 y DIFIEREN en 10, y en las 10 que difieren el lead
+// tiene entre 66 días y 4 años de antigüedad. lead.campaign es el registro
+// histórico de Zenvia; esto es el clic de ahora. Guardar el otro habría
+// atribuido pacientes de hoy a anuncios de 2022.
+//
+// Se exige type === "ad" porque por el mismo campo llegan otras cosas: una
+// respuesta a un mensaje directo de Instagram viene con channelName
+// "instagram", sin type y sin link (1 de cada 29 el primer día). Sin ese
+// filtro, esas entrarían contadas como anuncio.
+//
+// El id se deja como texto: vienen de 13 a 18 dígitos, de cuentas distintas, y
+// un identificador es una etiqueta, no un número.
+function clicDeAnuncio(message) {
+  const ci = message?.channelInteraction;
+  if (!ci || typeof ci !== "object") return null;
+  if (ci.type !== "ad") return null;
+  const id = String(ci.id ?? "").trim();
+  if (!/^[0-9]{6,}$/.test(id)) return null;
+  return { id, tipo: ci.type, enlace: typeof ci.link === "string" ? ci.link : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,7 +1481,7 @@ async function agruparMensajesSeguidos(env, { prospectId, interactionId, texto, 
   return { seguir: true, texto: textos.join("\n"), agrupados: textos.length };
 }
 
-async function processInboundMessage({ text, phone, prospectId, agentId, interactionId, channel, attachment, anuncio = null, agrupar = true }, env) {
+async function processInboundMessage({ text, phone, prospectId, agentId, interactionId, channel, attachment, anuncio = null, clicDeAnuncio = null, agrupar = true }, env) {
   // Deduplicate redelivered webhook events. Zenvia (or an upstream retry)
   // can redeliver the same interaction more than once — without this, each
   // redelivery re-runs the whole pipeline as if it were a brand new
@@ -1452,6 +1501,13 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
   // not just a duplicate row. claimInteraction() below uses a Postgres
   // primary key instead, which Postgres does guarantee atomically: only one
   // concurrent INSERT for a given interaction_id can ever succeed.
+  // Las dos mitades del anuncio, juntas para guardarlas: el identificador sale
+  // del mensaje y el texto del creativo sale del lead de Zenvia, y cada uno
+  // llega sin el otro. El identificador es el que siempre se puede resolver
+  // contra Meta; el texto es el que Sofía efectivamente leyó, cuando lo hubo.
+  const anuncioParaGuardar =
+    clicDeAnuncio || anuncio ? { id: clicDeAnuncio?.id ?? null, tipo: clicDeAnuncio?.tipo ?? null, texto: anuncio?.texto ?? null } : null;
+
   if (interactionId && !(await claimInteraction(env, interactionId))) {
     console.log(`Skipping duplicate delivery of interaction ${interactionId} for prospect ${prospectId}`);
     return;
@@ -1741,6 +1797,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       // pregunta por un tratamiento, Sofía la atiende desde el principio en vez
       // de caer otra vez en el tope con el primer mensaje.
       await upsertConversation(env, {
+        anuncio: anuncioParaGuardar,
         phoneHash,
         prospectId,
         channel,
@@ -1790,6 +1847,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       [{ role: "user", content: contentForHistory }, { role: "assistant", content: limitReply }]
     );
     await upsertConversation(env, {
+      anuncio: anuncioParaGuardar,
       phoneHash,
       prospectId,
       channel,
@@ -1934,6 +1992,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       [{ role: "user", content: contentForHistory }, { role: "assistant", content: technicalReply }]
     );
     await upsertConversation(env, {
+      anuncio: anuncioParaGuardar,
       phoneHash,
       prospectId,
       channel,
@@ -2359,6 +2418,8 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
   }
 
   await upsertConversation(env, {
+
+    anuncio: anuncioParaGuardar,
     phoneHash,
     prospectId,
     channel,
@@ -4745,6 +4806,9 @@ async function upsertConversation(env, {
   phoneHash,
   prospectId,
   channel,
+  // { id, tipo, texto } — el anuncio del que viene este mensaje, para dejarlo
+  // pegado a la paciente. Ver clicDeAnuncio() y la migración 20261222202029.
+  anuncio = null,
   lastMessage,
   escalated,
   escalationReason,
@@ -4762,6 +4826,16 @@ async function upsertConversation(env, {
     apikey: env.SUPABASE_SERVICE_ROLE_KEY,
     Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
     "Content-Type": "application/json",
+  };
+
+  // El anuncio solo se escribe cuando llegó, igual que el nombre de la
+  // paciente y por lo mismo: un null acá significa "este mensaje no venía de un
+  // anuncio", no "ya no viene de ninguno". Pisarlo borraría el anuncio del
+  // primer mensaje, que es justo el que explica la conversación. Cuando SÍ
+  // llega uno nuevo sí se pisa: el anuncio de hoy explica el mensaje de hoy.
+  const campsDelAnuncio = {
+    ...(anuncio?.id ? { anuncio_id: anuncio.id, anuncio_tipo: anuncio.tipo ?? null, anuncio_en: new Date().toISOString() } : {}),
+    ...(anuncio?.texto ? { anuncio_texto: anuncio.texto } : {}),
   };
 
   let lastFailure = null;
@@ -4867,6 +4941,7 @@ async function upsertConversation(env, {
               // topa en 5000 prospectos. Guardándolo acá, toda conversación
               // nueva queda con su número sin depender de Zenvia.
               phone_number: phone ?? null,
+              ...campsDelAnuncio,
               // prospectId doesn't change across turns for the same phone_hash,
               // but writing it every time (instead of only on insert) means any
               // row created before this column existed still gets backfilled the
@@ -4898,6 +4973,7 @@ async function upsertConversation(env, {
               tamizaje_peso: tamizaje?.peso ?? null,
               patient_name: patientName ?? null,
               phone_number: phone ?? null,
+              ...campsDelAnuncio,
             }),
           });
         }
@@ -7957,6 +8033,9 @@ async function processRetryBatch(env, batch) {
           interactionId: `retry:${last.id}`,
           channel,
           attachment,
+          // El reintento es justo para mensajes que nunca tuvieron respuesta:
+          // si venían de un anuncio, es el caso donde más falta hace saberlo.
+          clicDeAnuncio: clicDeAnuncio(message),
           agrupar: false,
         },
         env
