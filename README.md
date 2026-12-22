@@ -1394,6 +1394,19 @@ chat web y "Probar a Sofía" usen el mismo modelo que WhatsApp. Qué cambia el
 código según el modelo —y por qué el thinking no se puede apagar de la familia
 5.6 en adelante— está en `camposDelModelo()`, arriba de `callClaude()`.
 
+Aparte va el modelo que **clasifica** (etiqueta, tema, tono y el tamizaje), que
+no es el que contesta. Sin definir se usa `claude-haiku-4-5`, el de hoy:
+
+```
+CLAUDE_MODELO_CLASIFICADOR
+```
+
+Esta solo existe en el Worker: Pages no clasifica. El candidato es
+`claude-haiku-5-5`, que cuesta una décima parte y que sí deja apagar el
+thinking, pero no se cambia sin medir — decide la etiqueta del traspaso y
+guarda un dato clínico. Para compararlos, en el otro repo:
+`node scripts/medir-modelo.mjs --solo-clasificador`.
+
 Opcional (recomendada, ver 1.7 — Zenvia no firma webhooks):
 
 ```bash

@@ -4294,6 +4294,24 @@ export function modeloConversacional(env) {
     : MODELO_CONVERSACIONAL_POR_DEFECTO;
 }
 
+// El clasificador es otra llamada y otro modelo: corre en cada turno, no habla
+// con nadie y lo único que devuelve son cinco campos (etiqueta, tema, tono y
+// el tamizaje). Por eso tiene su propia variable y su propio valor por
+// defecto, que NO cambia: sigue siendo el de hoy.
+//
+// El candidato a medir es claude-haiku-5-5, que cuesta una décima parte. No se
+// cambia a ciegas: este clasificador es el que decide qué etiqueta lleva la
+// conversación cuando se traspasa, y el tamizaje que guarda es un dato
+// clínico. Para compararlos está scripts/medir-modelo.mjs en el otro repo.
+export const MODELO_CLASIFICADOR_POR_DEFECTO = "claude-haiku-4-5";
+
+export function modeloClasificador(env) {
+  const configurado = env?.CLAUDE_MODELO_CLASIFICADOR;
+  return typeof configurado === "string" && configurado.trim()
+    ? configurado.trim()
+    : MODELO_CLASIFICADOR_POR_DEFECTO;
+}
+
 // Modelos que solo aceptan thinking adaptativo: mandarles
 // `thinking: { type: "disabled" }` o un presupuesto de tokens es un 400.
 //
@@ -4303,8 +4321,25 @@ export function modeloConversacional(env) {
 const SIN_THINKING_APAGABLE =
   /^claude-(opus-5-[5-9]|sonnet-5-[6-9]|haiku-5-[5-9]|fable-5|mythos-5)/;
 
+// ...pero hay modelos de esa familia que SÍ aceptan apagarlo, y para un
+// clasificador eso cambia todo. La tabla oficial ("Thinking types by model",
+// docs/en/build-with-claude/thinking/reference/configuration) dice que en
+// Haiku 5.5 `disabled` es "Off, at high or lower": funciona mientras el
+// esfuerzo no pase de "high", y el valor por defecto del modelo es "medium".
+//
+// Importa porque Haiku 5.5 cuesta una décima parte del 4.5 ($0,10/$0,50 por
+// millón contra $1/$5) y con el thinking apagado esa rebaja no se gasta en
+// pensar. A un clasificador no se le pide razonar: se le pide leer una
+// conversación y devolver cinco campos.
+//
+// Va por ID exacto y no por familia a propósito. De los Haiku que vengan
+// después no sabemos nada, y para esos conviene seguir asumiendo lo de arriba.
+const ACEPTAN_THINKING_APAGADO = new Set(["claude-haiku-5-5"]);
+
 function exigeThinking(modelo) {
-  return SIN_THINKING_APAGABLE.test(String(modelo || ""));
+  const id = String(modelo || "");
+  if (ACEPTAN_THINKING_APAGADO.has(id)) return false;
+  return SIN_THINKING_APAGABLE.test(id);
 }
 
 // Arma los campos del cuerpo que dependen del modelo.
@@ -5257,7 +5292,7 @@ async function addEscalationNote(env, prospectId, escalationReason) {
 // conversation to the group).
 // ---------------------------------------------------------------------------
 
-async function getAvailableLabels(env) {
+export async function getAvailableLabels(env) {
   try {
     const res = await fetchWithTimeout(`${ZENVIA_API_BASE}/as-user/labels?api-key=${env.ZENVIA_API_KEY}`);
     if (!res.ok) return [];
@@ -5300,7 +5335,7 @@ function calcularIMC(medidas) {
   return Number.isFinite(imc) && imc >= 10 && imc <= 80 ? Math.round(imc * 10) / 10 : null;
 }
 
-async function classifyEscalationWithHaiku(env, history, availableLabels, anuncio = null) {
+export async function classifyEscalationWithHaiku(env, history, availableLabels, anuncio = null) {
   try {
     const labelsContext = availableLabels.map((l) => `${l.key}: ${l.name}`).join("\n");
     const transcript = history
@@ -5323,8 +5358,12 @@ async function classifyEscalationWithHaiku(env, history, availableLabels, anunci
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        model: "claude-haiku-4-5",
-        max_tokens: 300,
+        // Esfuerzo "low" y 300 tokens de techo: es una etiqueta, no un
+        // ensayo. Si el modelo configurado resulta ser uno que piensa por
+        // obligación, camposDelModelo() le suma la holgura para que el JSON
+        // no se corte a la mitad; con Haiku 5.5 el thinking se apaga y no
+        // hace falta ninguna holgura.
+        ...camposDelModelo(modeloClasificador(env), { maxTokens: 300, esfuerzo: "low" }),
         system:
           "Eres un clasificador de conversaciones de WhatsApp para una clínica de cirugía plástica. " +
           "Responde ÚNICAMENTE con un objeto JSON válido (sin texto adicional, sin markdown), con " +
