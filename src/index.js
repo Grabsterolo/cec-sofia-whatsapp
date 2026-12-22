@@ -1264,11 +1264,11 @@ function notaDeAnuncio(anuncio) {
   );
 }
 
-function conNotaDeAnuncio(mensajes, anuncio, procedureInterest) {
+function conNotaDeAnuncio(mensajes, anuncio, procedureCode) {
   if (!anuncio) return mensajes;
   // Cuando ya se sabe el tratamiento la nota solo estorba: la conversación pudo
   // haber pasado a otro tema y el anuncio la empujaría de vuelta al del clic.
-  if (yaSabemosElProcedimiento(procedureInterest)) return mensajes;
+  if (yaSabemosElProcedimiento(procedureCode)) return mensajes;
 
   const desdeElFinal = [...mensajes].reverse().findIndex((m) => m?.role === "user");
   if (desdeElFinal < 0) return mensajes;
@@ -1305,9 +1305,9 @@ function conNotaDeAnuncio(mensajes, anuncio, procedureInterest) {
 // Mismo criterio que conNotaDeAnuncio, y por la misma razón: cuando ya se sabe
 // el procedimiento no se manda, para no empujar la clasificación de vuelta al
 // tema del clic si la conversación ya se movió a otro.
-function anuncioParaClasificar(anuncio, procedureInterest) {
+function anuncioParaClasificar(anuncio, procedureCode) {
   if (!anuncio) return null;
-  if (yaSabemosElProcedimiento(procedureInterest)) return null;
+  if (yaSabemosElProcedimiento(procedureCode)) return null;
   return anuncio;
 }
 
@@ -1697,6 +1697,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
         phoneHash,
         messages: session.messages,
         procedureInterest: conversationState.procedureInterest,
+        procedureCode: conversationState.procedureCode,
       })
     : null;
 
@@ -1713,7 +1714,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     // necesita un asesor, solo que todavía no hay ninguno. El motivo nombra el
     // tratamiento cuando se sabe, porque "conversación larga" no le dice NADA al
     // asesor que abre el caso a las 8 de la mañana.
-    const motivoTope = yaSabemosElProcedimiento(conversationState.procedureInterest)
+    const motivoTope = yaSabemosElProcedimiento(conversationState.procedureCode)
       ? `conversación larga fuera de horario sobre ${conversationState.procedureInterest}`
       : "conversación larga fuera de horario, sin tratamiento definido todavía";
     await marcarTraspasoPendiente(env, phoneHash, motivoTope);
@@ -1772,7 +1773,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       prospectId,
       history,
       escalationReason: limitReasonText,
-      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureInterest),
+      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureCode),
     });
     const traspasoTope = await transferToNextAgentInPool(env, prospectId, { phoneHash });
     await registrarHandoff(env, {
@@ -1838,7 +1839,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
 
   // El anuncio de origen, cuando viene y cuando todavía no se sabe de qué
   // tratamiento se trata (ver anuncioDelProspecto y conNotaDeAnuncio).
-  const historyConAnuncio = conNotaDeAnuncio(historyConNota, anuncio, conversationState.procedureInterest);
+  const historyConAnuncio = conNotaDeAnuncio(historyConNota, anuncio, conversationState.procedureCode);
   const leyoElAnuncio = historyConAnuncio !== historyConNota;
   if (leyoElAnuncio) {
     console.log("SOFIA_NOTA_ANUNCIO", JSON.stringify({
@@ -1916,7 +1917,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       prospectId,
       history,
       escalationReason: "falla_tecnica_claude",
-      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureInterest),
+      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureCode),
     });
     const traspasoFalla = await transferToNextAgentInPool(env, prospectId, { phoneHash });
     await registrarHandoff(env, {
@@ -2187,7 +2188,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     // guardados y la conversación aparezca bien en el dashboard desde la noche.
     const availableLabels = await getAvailableLabels(env);
     agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels,
-      anuncioParaClasificar(anuncio, conversationState.procedureInterest));
+      anuncioParaClasificar(anuncio, conversationState.procedureCode));
     if (agility.label) await addLabelToProspect(env, prospectId, agility.label);
     console.log("SOFIA_TRASPASO_DIFERIDO", JSON.stringify({
       prospectId, motivo: escalation_reason, yaEstabaPendiente,
@@ -2201,7 +2202,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     // tratamiento y el sentimiento queden guardados desde ya.
     const availableLabels = await getAvailableLabels(env);
     agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels,
-      anuncioParaClasificar(anuncio, conversationState.procedureInterest));
+      anuncioParaClasificar(anuncio, conversationState.procedureCode));
     if (agility.label) await addLabelToProspect(env, prospectId, agility.label);
     console.log("SOFIA_ESCALACION_EN_ESPERA", JSON.stringify({ prospectId, motivo: escalation_reason }));
   } else if (escalarAhora) {
@@ -2220,7 +2221,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       prospectId,
       history: updatedHistory,
       escalationReason: motivoEscalacion,
-      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureInterest),
+      anuncio: anuncioParaClasificar(anuncio, conversationState.procedureCode),
     });
     const traspaso = await transferToNextAgentInPool(env, prospectId, { phoneHash });
     await registrarHandoff(env, {
@@ -2307,7 +2308,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
 
     const yaClasificada =
       conversationState.messageCount >= 2 &&
-      yaSabemosElProcedimiento(conversationState.procedureInterest) &&
+      yaSabemosElProcedimiento(conversationState.procedureCode) &&
       !hayRespuestaClinicaQueCapturar;
 
     if (yaClasificada) {
@@ -2338,7 +2339,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
       }
       const availableLabels = await getAvailableLabels(env);
       agility = await classifyEscalationWithHaiku(env, updatedHistory, availableLabels,
-        anuncioParaClasificar(anuncio, conversationState.procedureInterest));
+        anuncioParaClasificar(anuncio, conversationState.procedureCode));
       if (agility.label) {
         await addLabelToProspect(env, prospectId, agility.label);
       }
@@ -3028,13 +3029,13 @@ const SIN_TRATAMIENTO =
 // para pasarla como siempre. Ante la duda —o si una lectura falla— null:
 // mandarle al equipo a un no paciente cuesta un rato; equivocarse al revés
 // cuesta un paciente.
-async function motivoParaCerrarSinAsesor(env, { phoneHash, messages, procedureInterest }) {
+async function motivoParaCerrarSinAsesor(env, { phoneHash, messages, procedureInterest, procedureCode }) {
   if (esSilencio(ultimoMensajeDeSofia(messages))) return "Sofía ya no le respondía";
   if (SIN_TRATAMIENTO.test(procedureInterest ?? "")) return `sin tratamiento (${procedureInterest})`;
   // "Descartado" en Seguimiento es la palabra de una persona que ya revisó el
   // caso. Pero si después apareció un tratamiento concreto, la conversación
   // cambió y vuelve a merecer un asesor.
-  if (!yaSabemosElProcedimiento(procedureInterest) && (await elEquipoLaDescarto(env, phoneHash))) {
+  if (!yaSabemosElProcedimiento(procedureCode) && (await elEquipoLaDescarto(env, phoneHash))) {
     return "el equipo ya la había descartado";
   }
   return null;
@@ -4611,7 +4612,7 @@ async function saveSessionWithRetry(env, phoneHash, channel, baseMessages, baseV
 
 async function getConversationState(env, phoneHash) {
   const res = await fetch(
-    `${env.SUPABASE_URL}/rest/v1/sofia_conversations?phone_hash=eq.${phoneHash}&select=message_count,escalated,escalation_reason,last_interaction_id,procedure_interest,sentiment,traspaso_pendiente_desde,escalacion_espera_desde,ofrecimiento_sin_respuesta_desde,tamizaje_embarazo,tamizaje_lactancia,tamizaje_peso&limit=1`,
+    `${env.SUPABASE_URL}/rest/v1/sofia_conversations?phone_hash=eq.${phoneHash}&select=message_count,escalated,escalation_reason,last_interaction_id,procedure_interest,procedure_code,sentiment,traspaso_pendiente_desde,escalacion_espera_desde,ofrecimiento_sin_respuesta_desde,tamizaje_embarazo,tamizaje_lactancia,tamizaje_peso&limit=1`,
     {
       headers: {
         apikey: env.SUPABASE_SERVICE_ROLE_KEY,
@@ -4619,7 +4620,7 @@ async function getConversationState(env, phoneHash) {
       },
     }
   );
-  if (!res.ok) return { messageCount: 0, escalated: false, escalationReason: null, lastInteractionId: null, procedureInterest: null, sentiment: null, traspasoPendienteDesde: null, escalacionEsperaDesde: null, ofrecimientoSinRespuestaDesde: null, tamizajeEmbarazo: null, tamizajeLactancia: null, tamizajePeso: null };
+  if (!res.ok) return { messageCount: 0, escalated: false, escalationReason: null, lastInteractionId: null, procedureInterest: null, procedureCode: null, sentiment: null, traspasoPendienteDesde: null, escalacionEsperaDesde: null, ofrecimientoSinRespuestaDesde: null, tamizajeEmbarazo: null, tamizajeLactancia: null, tamizajePeso: null };
   const rows = await res.json();
   return {
     messageCount: rows[0]?.message_count ?? 0,
@@ -4631,6 +4632,10 @@ async function getConversationState(env, phoneHash) {
     // Se leen para poder saltarse la reclasificación cuando ya se sabe el
     // procedimiento — ver classifyEscalationWithHaiku en la rama sin escalar.
     procedureInterest: rows[0]?.procedure_interest ?? null,
+    // El código es la columna GENERADA: la base pasa el texto libre de arriba
+    // por sofia_procedure_code() y lo normaliza a la taxonomía cerrada. Es lo
+    // que decide si ya sabemos el procedimiento — ver yaSabemosElProcedimiento.
+    procedureCode: rows[0]?.procedure_code ?? null,
     sentiment: rows[0]?.sentiment ?? null,
     // Si ya hay un traspaso pendiente, no se le vuelve a prometer nada en cada
     // turno — ver el diferimiento en processInboundMessage.
@@ -5577,15 +5582,33 @@ function seDespidio(messages) {
 }
 
 // ¿El procedimiento que ya tenemos guardado es concreto, o todavía es genérico?
-// Mismo criterio que usa la vista sofia_followup_queue para decidir qué es un
-// interés real: si acá se afloja, se empieza a dar por bueno un "consulta de
-// precio" y la conversación nunca vuelve a clasificarse.
-const PROCEDIMIENTO_GENERICO =
-  /(informaci[oó]n general|no especificad|^general$|^precio|consulta de precio|informaci[oó]n de (precio|costo)|no identificado|no aplica|sin especificar|consulta general)/i;
-
-function yaSabemosElProcedimiento(procedureInterest) {
-  const p = (procedureInterest ?? "").trim();
-  return p !== "" && !PROCEDIMIENTO_GENERICO.test(p);
+// Se le pregunta al CÓDIGO y no al texto libre: el código es la columna
+// generada, que la base calcula con sofia_procedure_code() y normaliza a la
+// taxonomía cerrada. Es el mismo criterio que usan el seguimiento proactivo y
+// la cola de Seguimiento (procedure_code no nulo, distinto de 'sin_clasificar'
+// y que no empiece con 'generico'), así que ahora hay UNA sola definición de
+// qué es un interés real.
+//
+// 2026-12-22 — POR QUÉ CAMBIÓ. Acá había una expresión regular propia sobre el
+// texto libre, con nueve frases genéricas. La base tiene veinticuatro, y las
+// dos listas no coincidían: todo lo que la base llamaba genérico y esta
+// expresión no —"protocolo/tratamiento", "costo sesión", "información de
+// servicio"— pasaba por concreto, y entonces el atajo de abajo dejaba de
+// reclasificar desde el segundo mensaje.
+//
+// Lo que costaba, medido sobre los 30 días al 22 de diciembre de 2026: 482
+// conversaciones congeladas con un código genérico o sin clasificar, 337 de
+// ellas con más de un mensaje — la conversación siguió y el dato nunca se
+// volvió a mirar. El caso que lo destapó: una paciente preguntó por "ese
+// protocolo", Sofía le pidió el nombre, ella dijo "El radiese" y Sofía le dio
+// el precio de Radiesse. La fila quedó en sin_clasificar para siempre.
+//
+// Al código se le puede preguntar porque viaja en el mismo SELECT que el texto
+// (ver conversationState). Si la lectura falla llega null, que acá significa
+// "no sabemos todavía" y manda a reclasificar: el lado seguro.
+function yaSabemosElProcedimiento(procedureCode) {
+  const c = (procedureCode ?? "").trim();
+  return c !== "" && c !== "sin_clasificar" && !c.startsWith("generico");
 }
 
 async function runEscalationAgility(env, { prospectId, history, escalationReason, anuncio = null }) {
