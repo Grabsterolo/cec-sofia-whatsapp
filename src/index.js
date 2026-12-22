@@ -3235,7 +3235,7 @@ async function loadSofiaConfig(env) {
 // instrucción, y un modelo puede aplicarla mal. Este es el otro freno, el que
 // no se equivoca: si no hay criterios cargados, el texto no se manda y no hay
 // nada que interpretar.
-function bloqueDeCriterios(cfg) {
+export function bloqueDeCriterios(cfg) {
   if (!cfg?.preclasificacion_enabled) return null;
 
   const procedimientos = (cfg.preclasificacion_procedimientos || [])
@@ -3490,7 +3490,7 @@ const PLACEHOLDER_SIN_TEXTO = "[mensaje sin texto]";
 // Medido: 49 de 2.937 mensajes de paciente (1,7%) sobre 1.000 sesiones. Hoy
 // igual se embeben en OpenAI y recuperan seis chunks al azar que terminan en
 // el prompt de Claude, unos 290 viajes completos al mes para nada.
-function textoDeBusqueda(history) {
+export function textoDeBusqueda(history) {
   return history
     .filter((m) => m.role === "user" && contentToText(m.content).trim() !== PLACEHOLDER_SIN_TEXTO)
     .slice(-2)
@@ -3502,7 +3502,7 @@ function textoDeBusqueda(history) {
 // en sumarFichasNombradas().
 const MAX_FRAGMENTOS = 6;
 
-async function ragSearch(env, history) {
+export async function ragSearch(env, history) {
   const searchQuery = textoDeBusqueda(history);
 
   // Sin texto que buscar, Sofía responde con el knowledge_base completo — que
@@ -3673,7 +3673,7 @@ const INSTRUCCIONES_PROMOCIONES =
 //
 // Es el mismo corte con el que reindex.js (en el repo cecmarketing) arma los
 // fragmentos, así que la ficha es el mismo texto que el fragmento guardado.
-function indexarTratamientos(knowledgeBase) {
+export function indexarTratamientos(knowledgeBase) {
   if (!knowledgeBase) return [];
   const esLineaDeNombre = (l) => /^\*\*[^*]+\*\*/.test(l.trim());
   // Ningún nombre de tratamiento lleva dos puntos; los títulos que los llevan
@@ -3796,7 +3796,7 @@ function variantesDeNombre(nombre) {
 // Se compara por contenido y no por `category`: las promociones de la sección
 // 6 usan los mismos nombres ("Limpieza facial"), y un fragmento de promoción
 // no es la ficha del tratamiento.
-function sumarFichasNombradas(chunks, tratamientos, texto) {
+export function sumarFichasNombradas(chunks, tratamientos, texto) {
   if (chunks.length === 0 || !texto) return { fragmentos: chunks, nombradas: [] };
   const textoNormalizado = normalizarNombre(texto);
 
@@ -4013,7 +4013,7 @@ const NOTA_DE_IDIOMA =
 // nota del sistema en español (ver conNotaNocturna), y esa nota, contada como si
 // la hubiera escrito ella, volvería el mensaje "español" y apagaría el aviso.
 // Así se decide sobre el historial de verdad y se escribe sobre el que viaja.
-function conAvisoDeIdioma(mensajes, mensajesParaDecidir = mensajes) {
+export function conAvisoDeIdioma(mensajes, mensajesParaDecidir = mensajes) {
   if (idiomaDelPaciente(mensajesParaDecidir) !== "en") return mensajes;
 
   const desdeElFinal = [...mensajes].reverse().findIndex((m) => m?.role === "user");
@@ -4045,7 +4045,7 @@ function bloqueDeIdioma(messages) {
   ].join(" ");
 }
 
-function buildSystemBlocks(system, knowledge_base, chunks, tratamientos, criterios = null, history = []) {
+export function buildSystemBlocks(system, knowledge_base, chunks, tratamientos, criterios = null, history = []) {
   const systemBlocks = [
     {
       type: "text",
@@ -4205,7 +4205,7 @@ function formatCostaRicaDateTime(date = new Date()) {
 // Ahora se guardan separados —que es la verdad— y se fusionan ACÁ, solo para
 // la llamada. Lo que recibe el modelo es idéntico a lo que recibía antes;
 // lo que cambia es que el registro quedó bien.
-function fusionarTurnosSeguidos(history) {
+export function fusionarTurnosSeguidos(history) {
   const salida = [];
   // La API además exige que el PRIMER mensaje sea del paciente. Hoy no puede
   // pasar de otra forma —processInboundMessage siempre recorta después de
@@ -4248,11 +4248,11 @@ function fusionarTurnosSeguidos(history) {
 // comportamiento va en los dos.
 
 // El modelo con el que Sofía contesta hoy, en producción.
-const MODELO_CONVERSACIONAL_POR_DEFECTO = "claude-sonnet-5";
+export const MODELO_CONVERSACIONAL_POR_DEFECTO = "claude-sonnet-5";
 
 // Variable de entorno (`wrangler secret put` no hace falta: no es un secreto,
 // va en [vars] o en el panel de Cloudflare). Sin definir, el de arriba.
-function modeloConversacional(env) {
+export function modeloConversacional(env) {
   const configurado = env?.CLAUDE_MODELO_CONVERSACIONAL;
   return typeof configurado === "string" && configurado.trim()
     ? configurado.trim()
@@ -4284,7 +4284,7 @@ function exigeThinking(modelo) {
 // esfuerzo arranca en "low" a propósito: es lo que la guía indica para código
 // que venía corriendo sin thinking. El valor por defecto del modelo es
 // "medium", que piensa —y cobra— más en cada mensaje.
-function camposDelModelo(modelo, { maxTokens, esfuerzo = "low", holguraThinking = 1024 } = {}) {
+export function camposDelModelo(modelo, { maxTokens, esfuerzo = "low", holguraThinking = 1024 } = {}) {
   if (!exigeThinking(modelo)) {
     return {
       model: modelo,
@@ -4307,7 +4307,7 @@ function camposDelModelo(modelo, { maxTokens, esfuerzo = "low", holguraThinking 
 // juntan TODOS los bloques de texto y no solo el primero porque la respuesta
 // puede venir partida en varios; las etiquetas ([ESCALAR], [PROGRAMAR],
 // [NO_RESPONDER]) se siguen leyendo igual sobre el texto unido.
-function textoDeLaRespuesta(data) {
+export function textoDeLaRespuesta(data) {
   const bloques = Array.isArray(data?.content) ? data.content : [];
   return bloques
     .filter((b) => b?.type === "text" && typeof b.text === "string")
@@ -4334,7 +4334,7 @@ function jsonCrudoDeLaRespuesta(data) {
 // logReliabilityEvent a propósito: la base tiene un CHECK sobre event_type y un
 // tipo nuevo se rechazaría en silencio (ver scripts/revisar-eventos.mjs en el
 // repo del dashboard).
-function revisarRespuesta(data) {
+export function revisarRespuesta(data) {
   const texto = textoDeLaRespuesta(data);
   const parada = data?.stop_reason ?? null;
 
