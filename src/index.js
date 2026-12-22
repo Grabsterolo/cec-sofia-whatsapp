@@ -686,7 +686,7 @@ async function redactarSeguimiento(env, messages, { primerMensaje = false } = {}
       return resp(respaldo, `api_${res.status}`);
     }
     const data = await res.json();
-    const texto = (data?.content || []).find((b) => b.type === "text")?.text?.trim();
+    const texto = textoDeLaRespuesta(data);
 
     // Validación. Cualquier duda cae al respaldo, nunca al mensaje del modelo.
     const u = data?.usage;
@@ -1913,14 +1913,14 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
     return;
   }
 
-  // claude-sonnet-5 returns extended thinking by default, so content[0] is
-  // often a {type: "thinking"} block rather than the reply — find the text
-  // block explicitly instead of assuming it's first.
-  const textBlock = (claudeData?.content || []).find((b) => b.type === "text");
+  // La respuesta se lee por tipo de bloque y nunca por posición: con thinking
+  // encendido (obligatorio desde la familia 5.6) content[0] es el pensamiento,
+  // y content[0].text devuelve vacío sin que nada falle. Ver
+  // textoDeLaRespuesta().
   // Red por si repitió la nota en vez de actuar sobre ella — ver
   // quitarNotaFiltrada(). Antes de parseEscalation para que las etiquetas se
   // sigan leyendo igual.
-  const { texto: rawText, filtrada: notaFiltrada } = quitarNotaFiltrada(textBlock?.text ?? "");
+  const { texto: rawText, filtrada: notaFiltrada } = quitarNotaFiltrada(textoDeLaRespuesta(claudeData));
   if (notaFiltrada) console.log("SOFIA_NOTA_NOCTURNA_FILTRADA", JSON.stringify({ prospectId }));
   let { reply, escalated: taggedEscalated, escalation_reason: taggedReason, shouldClose, silenced, silenceTag, programacion } =
     parseEscalation(rawText);
@@ -4228,6 +4228,147 @@ function fusionarTurnosSeguidos(history) {
   return salida;
 }
 
+// ---------------------------------------------------------------------------
+// Lo que cambia de una llamada a la API de Claude según el modelo
+// ---------------------------------------------------------------------------
+//
+// POR QUÉ EXISTE — hasta el 2026-12-22 cada llamada armaba el cuerpo a mano,
+// con el modelo escrito adentro y `thinking: { type: "disabled" }`. Los modelos
+// de la familia 5.6 en adelante NO dejan apagar el thinking: esa misma
+// petición devuelve 400 ("thinking.type.disabled is not supported for this
+// model"), así que el día que se cambie el modelo Sofía deja de contestar en la
+// primera llamada, no en un caso raro. Como callClaude reintenta tres veces, el
+// 400 se pagaría tres veces por mensaje antes de caer al respaldo.
+//
+// EL MODELO POR DEFECTO NO CAMBIA. Sigue siendo el de hoy; el nuevo entra solo
+// si alguien define la variable de entorno.
+//
+// ⚠ DUPLICADO A PROPÓSITO en ../cecmarketing/functions/api/_claude.js. Este
+// archivo no tiene imports y se lleva casi todo el volumen: un cambio de
+// comportamiento va en los dos.
+
+// El modelo con el que Sofía contesta hoy, en producción.
+const MODELO_CONVERSACIONAL_POR_DEFECTO = "claude-sonnet-5";
+
+// Variable de entorno (`wrangler secret put` no hace falta: no es un secreto,
+// va en [vars] o en el panel de Cloudflare). Sin definir, el de arriba.
+function modeloConversacional(env) {
+  const configurado = env?.CLAUDE_MODELO_CONVERSACIONAL;
+  return typeof configurado === "string" && configurado.trim()
+    ? configurado.trim()
+    : MODELO_CONVERSACIONAL_POR_DEFECTO;
+}
+
+// Modelos que solo aceptan thinking adaptativo: mandarles
+// `thinking: { type: "disabled" }` o un presupuesto de tokens es un 400.
+//
+// Se escribe por familia y no por lista cerrada de IDs porque la lista se queda
+// vieja sola. Lo que se asume es lo contrario de lo peligroso: si el modelo no
+// calza acá, se sigue mandando el cuerpo de siempre, que es el probado.
+const SIN_THINKING_APAGABLE =
+  /^claude-(opus-5-[5-9]|sonnet-5-[6-9]|haiku-5-[5-9]|fable-5|mythos-5)/;
+
+function exigeThinking(modelo) {
+  return SIN_THINKING_APAGABLE.test(String(modelo || ""));
+}
+
+// Arma los campos del cuerpo que dependen del modelo.
+//
+// maxTokens es el techo que hace falta para el TEXTO. Cuando el modelo piensa
+// por obligación, el pensamiento se cobra como salida y cuenta contra
+// max_tokens: con el techo de siempre la respuesta se corta antes de escribir
+// una sola palabra y vuelve un 200 sin bloque de texto. Por eso se suma
+// holguraThinking (~1.024, lo que la guía de migración recomienda para chat y
+// clasificadores con esfuerzo "low").
+//
+// esfuerzo arranca en "low" a propósito: es lo que la guía indica para código
+// que venía corriendo sin thinking. El valor por defecto del modelo es
+// "medium", que piensa —y cobra— más en cada mensaje.
+function camposDelModelo(modelo, { maxTokens, esfuerzo = "low", holguraThinking = 1024 } = {}) {
+  if (!exigeThinking(modelo)) {
+    return {
+      model: modelo,
+      max_tokens: maxTokens,
+      thinking: { type: "disabled" },
+    };
+  }
+  return {
+    model: modelo,
+    max_tokens: maxTokens + holguraThinking,
+    thinking: { type: "adaptive" },
+    output_config: { effort: esfuerzo },
+  };
+}
+
+// Junta los bloques de texto en orden.
+//
+// POR QUÉ NO content[0] — con thinking encendido el primer bloque suele ser
+// {type: "thinking"}, y leer por posición devuelve vacío sin que nada falle. Se
+// juntan TODOS los bloques de texto y no solo el primero porque la respuesta
+// puede venir partida en varios; las etiquetas ([ESCALAR], [PROGRAMAR],
+// [NO_RESPONDER]) se siguen leyendo igual sobre el texto unido.
+function textoDeLaRespuesta(data) {
+  const bloques = Array.isArray(data?.content) ? data.content : [];
+  return bloques
+    .filter((b) => b?.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("")
+    .trim();
+}
+
+// Para respuestas que son un JSON (clasificarConversacion). Va el ÚLTIMO bloque
+// de texto, no el primero ni todos juntos: un bloque anterior puede traer JSON
+// a medias, y concatenarlos deja algo que no parsea.
+function jsonCrudoDeLaRespuesta(data) {
+  const bloques = Array.isArray(data?.content) ? data.content : [];
+  const textos = bloques.filter((b) => b?.type === "text" && typeof b.text === "string");
+  return textos.length ? textos[textos.length - 1].text.trim() : "";
+}
+
+// Qué hacer con una respuesta que llegó con HTTP 200.
+//
+// Devuelve { texto, usable, reintentable, motivo }. El motivo se registra
+// aunque la respuesta sirva: es la única forma de ver desde afuera que el
+// modelo se está quedando sin techo o que los clasificadores de seguridad están
+// rechazando mensajes de pacientes. Va por console.error y NO por
+// logReliabilityEvent a propósito: la base tiene un CHECK sobre event_type y un
+// tipo nuevo se rechazaría en silencio (ver scripts/revisar-eventos.mjs en el
+// repo del dashboard).
+function revisarRespuesta(data) {
+  const texto = textoDeLaRespuesta(data);
+  const parada = data?.stop_reason ?? null;
+
+  // 200, pero la salida nunca calzó con el esquema y puede venir a medias. Se
+  // descarta ENTERA —y no se corre ninguna tool— y se reintenta: a veces la
+  // segunda sí calza. Hoy ninguna llamada usa structured outputs ni strict
+  // tools, así que esto es una red para cuando se usen.
+  if (parada === "schema_enforcement_failed") {
+    return { texto: "", usable: false, reintentable: true, motivo: "schema_enforcement_failed" };
+  }
+
+  // Los clasificadores de seguridad rechazaron la petición. Reintentar con el
+  // mismo modelo y el mismo texto da exactamente lo mismo, así que no se
+  // reintenta: que el llamador use su respaldo de una vez.
+  if (parada === "refusal") {
+    const categoria = data?.stop_details?.category ?? "sin_categoria";
+    return { texto: "", usable: false, reintentable: false, motivo: `refusal:${categoria}` };
+  }
+
+  // Se acabó el techo. Con thinking encendido esto pasa por el pensamiento, no
+  // por la respuesta: puede no quedar texto, o quedar cortado a media frase. Si
+  // hay texto se usa (es lo que se hacía antes de este bloque), pero queda
+  // anotado.
+  if (parada === "max_tokens") {
+    return { texto, usable: texto !== "", reintentable: texto === "", motivo: "max_tokens" };
+  }
+
+  if (!texto) {
+    return { texto: "", usable: false, reintentable: true, motivo: "sin_bloque_de_texto" };
+  }
+
+  return { texto, usable: true, reintentable: false, motivo: null };
+}
+
 async function callClaude(env, systemBlocks, history) {
   let lastFailure = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -4241,22 +4382,26 @@ async function callClaude(env, systemBlocks, history) {
           "content-type": "application/json",
         },
         body: JSON.stringify({
-          // Promo pricing through 2026-08-31 — re-evaluate the model choice after that.
-          model: "claude-sonnet-5",
-          max_tokens: 1024,
-          // claude-sonnet-5 runs adaptive thinking by default, which put the
-          // reply text in content[1] instead of content[0] (see callers of
-          // this function). Disabling it keeps content[0] a plain text block.
-          thinking: { type: "disabled" },
+          // Modelo, thinking, effort y techo de max_tokens salen de
+          // camposDelModelo() porque los cuatro dependen del modelo: los de la
+          // familia 5.6 en adelante no dejan apagar el thinking y devuelven 400
+          // con el cuerpo de siempre. Por defecto sigue siendo el de hoy.
+          ...camposDelModelo(modeloConversacional(env), { maxTokens: 1024 }),
           system: systemBlocks,
           messages: fusionarTurnosSeguidos(history),
         }),
       }, 15000);
       if (response.ok) {
         const data = await response.json();
-        const hasTextBlock = Array.isArray(data?.content) && data.content.some((b) => b.type === "text");
-        if (hasTextBlock) return data;
-        lastFailure = "response ok but no text block in content";
+        const revision = revisarRespuesta(data);
+        if (revision.motivo) {
+          console.error("SOFIA_CLAUDE_PARADA", JSON.stringify({ motivo: revision.motivo, usable: revision.usable }));
+        }
+        if (revision.usable) return data;
+        // Un rechazo de los clasificadores de seguridad no se reintenta: con el
+        // mismo modelo y el mismo texto vuelve igual. Que caiga al respaldo ya.
+        if (!revision.reintentable) return null;
+        lastFailure = revision.motivo;
       } else {
         lastFailure = `http ${response.status}`;
       }
@@ -5204,10 +5349,22 @@ async function classifyEscalationWithHaiku(env, history, availableLabels, anunci
       }),
     }, 10000);
     const data = await response.json();
-    const textBlock = (data?.content || []).find((b) => b.type === "text");
+    // Antes de parsear nada: una respuesta que paró por rechazo de seguridad o
+    // porque la salida nunca calzó con el esquema trae JSON a medias o no trae
+    // nada, y JSON.parse revienta al catch de abajo sin decir por qué.
+    const revision = revisarRespuesta(data);
+    if (revision.motivo) {
+      console.error("SOFIA_CLASIFICADOR_PARADA", JSON.stringify({ motivo: revision.motivo, usable: revision.usable }));
+    }
+    if (!revision.usable) {
+      // Mismo "sin dato" que el catch de abajo: la conversación queda sin
+      // clasificar, que es lo correcto. Inventar una etiqueta o un tamizaje a
+      // partir de un JSON cortado es peor que no tenerlo.
+      return { label: null, procedureInterest: null, sentiment: null, tamizaje: SIN_TAMIZAJE, medidas: SIN_MEDIDAS };
+    }
     // Haiku sometimes wraps the JSON in a ```json ... ``` fence despite the
     // system prompt asking it not to — strip that before parsing.
-    const cleanedText = (textBlock?.text ?? "{}").replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
+    const cleanedText = (jsonCrudoDeLaRespuesta(data) || "{}").replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
     const parsed = JSON.parse(cleanedText);
 
     const label = availableLabels.some((l) => l.key === parsed.label) ? parsed.label : null;

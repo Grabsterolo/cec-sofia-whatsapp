@@ -1381,6 +1381,19 @@ wrangler secret put OPENAI_API_KEY
 wrangler secret put ANTHROPIC_API_KEY
 ```
 
+Opcional, para cambiar el modelo con el que Sofía contesta sin tocar el código
+(no es un secreto: va en `[vars]` de `wrangler.toml` o en el panel de
+Cloudflare). Sin definir se usa `claude-sonnet-5`, que es el de hoy:
+
+```
+CLAUDE_MODELO_CONVERSACIONAL
+```
+
+El mismo valor hay que ponerlo en Cloudflare Pages (`cecmarketing`) para que el
+chat web y "Probar a Sofía" usen el mismo modelo que WhatsApp. Qué cambia el
+código según el modelo —y por qué el thinking no se puede apagar de la familia
+5.6 en adelante— está en `camposDelModelo()`, arriba de `callClaude()`.
+
 Opcional (recomendada, ver 1.7 — Zenvia no firma webhooks):
 
 ```bash
