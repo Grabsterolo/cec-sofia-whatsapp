@@ -1058,8 +1058,8 @@ async function extractInboundFromInteraction(interaction, env) {
     channel,
     attachment,
     // El anuncio de ESTE mensaje. Va aparte del de prospect.leads[] porque no
-    // son el mismo dato — ver clicDeAnuncio().
-    clicDeAnuncio: clicDeAnuncio(message),
+    // son el mismo dato — ver anuncioDelMensaje().
+    clicDeAnuncio: anuncioDelMensaje(message),
   };
 }
 
@@ -1092,7 +1092,7 @@ async function extractInboundFromInteraction(interaction, env) {
 //
 // El id se deja como texto: vienen de 13 a 18 dígitos, de cuentas distintas, y
 // un identificador es una etiqueta, no un número.
-function clicDeAnuncio(message) {
+function anuncioDelMensaje(message) {
   const ci = message?.channelInteraction;
   if (!ci || typeof ci !== "object") return null;
   if (ci.type !== "ad") return null;
@@ -4807,7 +4807,7 @@ async function upsertConversation(env, {
   prospectId,
   channel,
   // { id, tipo, texto } — el anuncio del que viene este mensaje, para dejarlo
-  // pegado a la paciente. Ver clicDeAnuncio() y la migración 20261222202029.
+  // pegado a la paciente. Ver anuncioDelMensaje() y la migración 20261222202029.
   anuncio = null,
   lastMessage,
   escalated,
@@ -8035,7 +8035,7 @@ async function processRetryBatch(env, batch) {
           attachment,
           // El reintento es justo para mensajes que nunca tuvieron respuesta:
           // si venían de un anuncio, es el caso donde más falta hace saberlo.
-          clicDeAnuncio: clicDeAnuncio(message),
+          clicDeAnuncio: anuncioDelMensaje(message),
           agrupar: false,
         },
         env
