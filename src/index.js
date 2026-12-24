@@ -81,10 +81,39 @@ const EQUIPO_HORARIO_CR = {
   6: [8, 16],                                                  // sábado
 };
 
+// Días en que el equipo no trabaja aunque caigan entre semana.
+//
+// Sin esto un feriado es un día hábil cualquiera, y eso NO es un detalle
+// cosmético: Sofía transfiere el caso a un equipo que no está y, al
+// transferirlo, queda muda hasta que un humano lo cierre (ver el comentario de
+// EQUIPO_HORARIO_CR). Es exactamente el modo de falla que la atención nocturna
+// existe para evitar, solo que de día y sin que nada avise.
+//
+// El 2026-12-24 el agujero estaba abierto para los dos feriados que venían: el
+// 25 de diciembre y el 1 de enero caen VIERNES, así que el código los daba por
+// días hábiles de 8 a 6.
+//
+// Fechas de Costa Rica en AAAA-MM-DD. Hay que mantenerla a mano cada año —
+// Semana Santa se mueve y no se puede calcular con una regla fija. Las fechas
+// pasadas no estorban, así que se dejan en vez de borrarlas: son el registro de
+// lo que ya se contempló.
+const EQUIPO_FERIADOS_CR = new Set([
+  "2026-12-25", // Navidad
+  "2027-01-01", // Año nuevo
+]);
+
+// `cr` ya viene corrida a UTC-6, así que getUTC* da el día de Costa Rica.
+function esFeriadoCR(cr) {
+  const mes = String(cr.getUTCMonth() + 1).padStart(2, "0");
+  const dia = String(cr.getUTCDate()).padStart(2, "0");
+  return EQUIPO_FERIADOS_CR.has(`${cr.getUTCFullYear()}-${mes}-${dia}`);
+}
+
 function equipoDisponible(ahora = new Date()) {
   // Costa Rica es UTC-6 todo el año, sin horario de verano — mismo cálculo que
   // estaEnHorarioDeSeguimiento().
   const cr = new Date(ahora.getTime() - 6 * 3600_000);
+  if (esFeriadoCR(cr)) return false; // feriado, caiga el día que caiga
   const franja = EQUIPO_HORARIO_CR[cr.getUTCDay()];
   if (!franja) return false; // domingo
   const hora = cr.getUTCHours();
@@ -186,6 +215,10 @@ function proximaApertura(ahora = new Date()) {
     const dia = (diaHoy + salto) % 7;
     const franja = EQUIPO_HORARIO_CR[dia];
     if (!franja) continue;                      // domingo, cerrado
+    // El feriado se salta igual que el domingo. Sin esta línea, un 24 de
+    // diciembre a las 7 de la noche le prometía a la paciente que el equipo le
+    // escribe "mañana, de 8 de la mañana a 6 de la tarde": el 25 no hay nadie.
+    if (esFeriadoCR(new Date(cr.getTime() + salto * 24 * 3600_000))) continue;
     if (salto === 0 && horaAhora >= franja[0]) continue; // hoy ya abrieron
     const cuando = salto === 0 ? "hoy" : salto === 1 ? "mañana" : `el ${DIAS_CR[dia]}`;
     const cierre = franja[1] === 18 ? "6 de la tarde" : `${franja[1] - 12} de la tarde`;
@@ -8167,6 +8200,11 @@ async function upsertCleanupRowClosed(env, { prospectId, groupId }) {
 // Costa Rica es UTC-6 todo el año (sin horario de verano), así que alcanza con
 // restar 6 a la hora UTC — no hace falta Intl ni una tabla de zonas.
 function estaEnHorarioDeSeguimiento(ahora = new Date()) {
+  // En feriado tampoco, por la misma razón por la que no sale de noche: el
+  // seguimiento abre conversación, y una que termine pidiendo cita no tiene a
+  // quién ir a parar. Además gasta la ventana de 24 h de WhatsApp el día en que
+  // menos sirve. Se reanuda solo al día siguiente.
+  if (esFeriadoCR(new Date(ahora.getTime() - 6 * 3600_000))) return false;
   const horaCR = (ahora.getUTCHours() - 6 + 24) % 24;
   return horaCR >= FOLLOWUP_HOUR_START_CR && horaCR < FOLLOWUP_HOUR_END_CR;
 }
