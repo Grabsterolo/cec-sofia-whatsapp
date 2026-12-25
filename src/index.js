@@ -1597,7 +1597,8 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
   // getCurrentProspectAgentId) is treated as "a human might own this" and
   // skipped, never as "safe to proceed" — same fail-safe direction as the
   // payload-agentId fix this replaces.
-  const { agentId: liveAgentId, failed: agentLookupFailed, nombre: patientName } =
+  const { agentId: liveAgentId, failed: agentLookupFailed, nombre: patientName,
+          porque: motivoDelFallo } =
     await getCurrentProspectAgentId(env, prospectId);
   if (agentLookupFailed || (liveAgentId && HUMAN_AGENT_IDS.has(liveAgentId))) {
     console.log(
@@ -1608,7 +1609,7 @@ async function processInboundMessage({ text, phone, prospectId, agentId, interac
         eventType: "zenvia_lookup_failed",
         prospectId,
         phoneHash,
-        detail: "getCurrentProspectAgentId exhausted retries",
+        detail: `getCurrentProspectAgentId exhausted retries — ${motivoDelFallo || "sin motivo registrado"}`,
       });
     }
     return;
@@ -5174,6 +5175,14 @@ function extraerNombreDelProspecto(data) {
 }
 
 async function getCurrentProspectAgentId(env, prospectId) {
+  // `porque` guarda lo ÚLTIMO que contestó Zenvia, para que el que registra el
+  // fallo pueda decir por qué falló. Hasta el 2026-12-25 esta función tiraba esa
+  // información a la basura: devolvía `failed: true` y nada más. Ese día Sofía
+  // estuvo diez horas muda —29 pacientes sin respuesta— porque estas llamadas
+  // empezaron a ser rechazadas, y desde afuera NO SE PODÍA SABER si era la llave
+  // vencida, un bloqueo de Zenvia o un timeout: los tres se veían igual.
+  // Un número acá es la diferencia entre arreglarlo y adivinar.
+  let porque = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetchWithTimeout(`${ZENVIA_API_BASE}/prospect/${prospectId}?api-key=${env.ZENVIA_API_KEY}`);
@@ -5185,14 +5194,26 @@ async function getCurrentProspectAgentId(env, prospectId) {
           // Se aprovecha la misma respuesta: esta llamada ya se hacía en cada
           // mensaje, así que el nombre sale gratis.
           nombre: extraerNombreDelProspecto(data),
+          porque: null,
         };
       }
-    } catch {
-      // fall through to retry/backoff below
+      // El cuerpo suele traer el motivo en texto ("invalid api-key", "quota
+      // exceeded"). Se recorta: es para leerlo en una fila, no para guardarlo.
+      let cuerpo = "";
+      try {
+        cuerpo = (await res.text()).slice(0, 200).replace(/\s+/g, " ").trim();
+      } catch {
+        // da igual: con el número de estado ya alcanza
+      }
+      porque = `HTTP ${res.status}${cuerpo ? ` ${cuerpo}` : ""}`;
+    } catch (err) {
+      // Acá caen el timeout de 8 s y los errores de red, que NO son lo mismo que
+      // un rechazo: distinguirlos es justamente el punto.
+      porque = `sin respuesta (${err?.name || "error"}: ${String(err?.message || err).slice(0, 120)})`;
     }
     if (attempt < 3) await sleep(RETRY_DELAYS_MS[attempt - 1]);
   }
-  return { agentId: null, failed: true, nombre: null };
+  return { agentId: null, failed: true, nombre: null, porque };
 }
 
 // Retries transient failures (same RETRY_DELAYS_MS pattern as
