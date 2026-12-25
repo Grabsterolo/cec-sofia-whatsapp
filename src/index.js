@@ -5174,6 +5174,37 @@ function extraerNombreDelProspecto(data) {
   return null;
 }
 
+async function leerTextoSeguro(res) {
+  try {
+    return await res.text();
+  } catch {
+    return ""; // con el número de estado ya alcanza
+  }
+}
+
+// Qué guardar de un error, para que la fila sirva para algo.
+//
+// El 2026-12-25 la primera versión de esto guardaba los primeros 200 caracteres
+// y resultaron ser `<!DOCTYPE html> <!--[if lt IE 7]>...`: puro preámbulo. El
+// dato que el soporte de Zenvia necesita para encontrar la petición en SU
+// firewall es el Cloudflare Ray ID, y vive al final de esa página. Un registro
+// que obliga a ir a buscar el dato a mano no terminó el trabajo.
+function resumirCuerpoDeError(texto) {
+  if (!texto) return "";
+
+  // Página de bloqueo de un firewall: lo único que importa es el Ray ID.
+  const ray = texto.match(/Cloudflare Ray ID:\s*<strong[^>]*>?\s*([a-f0-9]{10,})/i)
+    || texto.match(/Cloudflare Ray ID:\s*([a-f0-9]{10,})/i);
+  if (ray) return ` bloqueado por el firewall (Cloudflare Ray ID: ${ray[1]})`;
+  if (/you have been blocked|Attention Required|cf-error-details/i.test(texto)) {
+    return " bloqueado por el firewall (sin Ray ID en la página)";
+  }
+
+  // Cualquier otra cosa (el JSON de error de Zenvia, por ejemplo) va recortada.
+  const limpio = texto.replace(/\s+/g, " ").trim().slice(0, 200);
+  return limpio ? ` ${limpio}` : "";
+}
+
 async function getCurrentProspectAgentId(env, prospectId) {
   // `porque` guarda lo ÚLTIMO que contestó Zenvia, para que el que registra el
   // fallo pueda decir por qué falló. Hasta el 2026-12-25 esta función tiraba esa
@@ -5197,15 +5228,7 @@ async function getCurrentProspectAgentId(env, prospectId) {
           porque: null,
         };
       }
-      // El cuerpo suele traer el motivo en texto ("invalid api-key", "quota
-      // exceeded"). Se recorta: es para leerlo en una fila, no para guardarlo.
-      let cuerpo = "";
-      try {
-        cuerpo = (await res.text()).slice(0, 200).replace(/\s+/g, " ").trim();
-      } catch {
-        // da igual: con el número de estado ya alcanza
-      }
-      porque = `HTTP ${res.status}${cuerpo ? ` ${cuerpo}` : ""}`;
+      porque = `HTTP ${res.status}${resumirCuerpoDeError(await leerTextoSeguro(res))}`;
     } catch (err) {
       // Acá caen el timeout de 8 s y los errores de red, que NO son lo mismo que
       // un rechazo: distinguirlos es justamente el punto.
